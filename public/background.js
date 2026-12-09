@@ -3153,7 +3153,8 @@
 
     if (type === MESSAGE_TYPES.getState) {
       // 読み取り専用。loadState() は前面化検知で中断副作用を持つため使わない。
-      loadStateRaw()
+      startupReady
+        .then(() => loadStateRaw())
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({
@@ -3165,7 +3166,14 @@
     }
 
     if (type === MESSAGE_TYPES.setState) {
-      saveState(message?.state)
+      const requestNonce = queueNonce;
+      startupReady
+        .then(() => {
+          if (requestNonce !== queueNonce) {
+            return loadStateRaw();
+          }
+          return saveState(message?.state);
+        })
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({
@@ -3183,7 +3191,8 @@
       closingTabIds.forEach((tabId) => {
         closeTabQuietly(tabId).catch(() => {});
       });
-      saveState(createIdleState())
+      startupReady
+        .then(() => saveState(createIdleState()))
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({
