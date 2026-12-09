@@ -1214,9 +1214,9 @@
   }
 
   // 起動直後の recover と初回 queueDownloads の saveState 競合を防ぐ。
-  const startupReady = recoverStateOnStartup().catch(() => {
-    saveState(createIdleState()).catch(() => {});
-  });
+  const startupReady = recoverStateOnStartup().catch(() =>
+    saveState(createIdleState()).catch(() => {}),
+  );
 
   async function saveState(nextState) {
     const normalized = normalizeState(nextState);
@@ -2814,8 +2814,12 @@
   }
 
   async function queueDownloads(payload) {
+    const currentNonce = ++queueNonce;
     // 起動直後の recover 書き込みと競合させない。
     await startupReady;
+    if (currentNonce !== queueNonce) {
+      return;
+    }
     const debugLogContext = normalizeDebugLogContext(
       payload?.debugLogContext,
       AGENT_LOG_SESSION_ID,
@@ -2840,7 +2844,6 @@
 
     const startedAt = new Date().toISOString();
     const pending = entries.map(summarizeEntry);
-    const currentNonce = ++queueNonce;
     postAgentLog(
       'background.js:queueDownloads',
       'download queue initialized',
