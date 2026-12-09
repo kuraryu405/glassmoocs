@@ -27,6 +27,31 @@
 
     let downloadRefreshTimer = 0;
     let debugClickProbeInstalled = false;
+    let refreshSeq = 0;
+    const panelRunState = new WeakMap();
+
+    function getPanelRunEntry(panel) {
+      let entry = panelRunState.get(panel);
+      if (!entry) {
+        entry = { runId: 0, graceTimer: 0 };
+        panelRunState.set(panel, entry);
+      }
+      return entry;
+    }
+
+    function advancePanelRun(panel) {
+      const entry = getPanelRunEntry(panel);
+      if (entry.graceTimer) {
+        window.clearTimeout(entry.graceTimer);
+        entry.graceTimer = 0;
+      }
+      entry.runId += 1;
+      return entry.runId;
+    }
+
+    function getPanelRunId(panel) {
+      return getPanelRunEntry(panel).runId;
+    }
 
     function getElementSummary(node) {
       if (!(node instanceof Element)) {
@@ -243,8 +268,11 @@
       ];
       if (!panels.length) return;
 
+      const seq = ++refreshSeq;
       const pageContext = getCurrentPageContext(document, window.location.href);
       const state = await getDownloadState();
+      if (seq !== refreshSeq) return;
+
       let slidesCapturePermissionGranted = false;
       try {
         slidesCapturePermissionGranted =
@@ -252,6 +280,7 @@
       } catch {
         slidesCapturePermissionGranted = false;
       }
+      if (seq !== refreshSeq) return;
       const busy =
         state.status === DOWNLOAD_STATUS.collecting ||
         state.status === DOWNLOAD_STATUS.downloading ||
@@ -362,7 +391,7 @@
           );
         }
 
-        if (statusNode && !(localBusy && isIdle) && !hasTransientError) {
+        if (statusNode && !localBusy && !hasTransientError) {
           setPanelNodeText(
             statusNode,
             formatDownloadStateText(state, pageContext),
@@ -371,7 +400,7 @@
 
         const progress = getDownloadProgress(state);
         if (progressNode instanceof HTMLElement) {
-          progressNode.hidden = !progress;
+          progressNode.hidden = localBusy || !progress;
         }
         if (progressBarNode instanceof HTMLElement) {
           progressBarNode.style.width = progress
@@ -528,7 +557,7 @@
       const token = hasGuard ? beginCollectionScope() : 0;
 
       try {
-        const result = await task(() => {
+        const result = await task(token, () => {
           if (hasGuard && !isCollectionScopeActive(token)) {
             throw typeof createCollectionCanceledError === 'function'
               ? createCollectionCanceledError()
@@ -541,9 +570,10 @@
       } catch (error) {
         if (
           error?.code !== 'canceled' &&
-          typeof clearStaleCollectingState === 'function'
+          typeof clearStaleCollectingState === 'function' &&
+          (!hasGuard || isCollectionScopeActive(token))
         ) {
-          await clearStaleCollectingState().catch(() => {});
+          await clearStaleCollectingState(token).catch(() => {});
         }
         throw error;
       } finally {
@@ -554,10 +584,10 @@
     }
 
     async function handleCourseCollectionRequest() {
-      return runWithCollectionGuard(async (assertActive) => {
+      return runWithCollectionGuard(async (token, assertActive) => {
         const debugLogContext = createDebugLogContext('course-collection');
         debugPanelLog('course collection action start', { debugLogContext });
-        const result = await collectCourseAssetsFromCurrentPage();
+        const result = await collectCourseAssetsFromCurrentPage(token);
         assertActive();
         debugPanelLog('course collection assets collected', {
           debugLogContext,
@@ -576,7 +606,7 @@
     }
 
     async function handleCurrentPageDownloadRequest() {
-      return runWithCollectionGuard(async (assertActive) => {
+      return runWithCollectionGuard(async (token, assertActive) => {
         const pageContext = getCurrentPageContext(
           document,
           window.location.href,
@@ -594,7 +624,7 @@
           AGENT_LOG_HYPOTHESES.queue,
         );
 
-        const payload = await buildCurrentPageDownloadPayload();
+        const payload = await buildCurrentPageDownloadPayload(token);
         assertActive();
         if (!payload.assets.length) {
           postAgentLog(
@@ -629,10 +659,10 @@
     }
 
     async function handleLectureDownloadRequest() {
-      return runWithCollectionGuard(async (assertActive) => {
+      return runWithCollectionGuard(async (token, assertActive) => {
         const debugLogContext = createDebugLogContext('lecture-download');
         debugPanelLog('lecture download action start', { debugLogContext });
-        const payload = await collectLectureAssetsFromCurrentPage();
+        const payload = await collectLectureAssetsFromCurrentPage(token);
         assertActive();
         debugPanelLog('lecture download assets collected', {
           debugLogContext,
@@ -668,8 +698,10 @@
         return;
       }
 
+      const runId = advancePanelRun(panel);
       const statusNode = panel.querySelector('.glassmoocs-download-status');
       const detailsNode = panel.querySelector('.glassmoocs-download-details');
+      const progressNode = panel.querySelector('.glassmoocs-download-progress');
       const pageContext = getCurrentPageContext(document, window.location.href);
 
       debugPanelLog('panel action run requested', {
@@ -685,6 +717,9 @@
         localBusy: true,
         hasTransientError: false,
       });
+      if (progressNode instanceof HTMLElement) {
+        progressNode.hidden = true;
+      }
       if (detailsNode instanceof HTMLElement) {
         detailsNode.hidden = false;
       }
@@ -695,11 +730,13 @@
       let succeeded = false;
       try {
         await action();
+        if (runId !== getPanelRunId(panel)) return;
         succeeded = true;
         debugPanelLog('panel action completed', {
           snapshot: getPanelDebugSnapshot(panel),
         });
       } catch (error) {
+        if (runId !== getPanelRunId(panel)) return;
         if (error?.code === 'canceled') {
           debugPanelLog('panel action canceled', {
             snapshot: getPanelDebugSnapshot(panel),
@@ -722,6 +759,7 @@
           snapshot: getPanelDebugSnapshot(panel),
         });
         const currentState = await getDownloadState();
+        if (runId !== getPanelRunId(panel)) return;
         panel.dataset.glassmoocsPanelError = 'true';
         panel.dataset.glassmoocsErrorStateSig =
           getBackgroundStateSignature(currentState);
@@ -736,10 +774,13 @@
         return;
       }
 
-      if (succeeded) {
+      if (succeeded && runId === getPanelRunId(panel)) {
         // background の queueDownloads() が非同期で state を書くまで
         // 一瞬 idle に戻ってボタンが再有効化されないよう猶予を置く。
-        window.setTimeout(() => {
+        const runEntry = getPanelRunEntry(panel);
+        runEntry.graceTimer = window.setTimeout(() => {
+          runEntry.graceTimer = 0;
+          if (runId !== getPanelRunId(panel)) return;
           if (panel.dataset.glassmoocsDownloadBusy === 'true') {
             panel.dataset.glassmoocsDownloadBusy = 'false';
           }
@@ -894,6 +935,7 @@
           if (action === 'reset') {
             event.preventDefault();
             event.stopPropagation();
+            advancePanelRun(panel);
             panel.dataset.glassmoocsDownloadBusy = 'false';
             delete panel.dataset.glassmoocsPanelError;
             delete panel.dataset.glassmoocsErrorStateSig;
