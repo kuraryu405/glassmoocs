@@ -17,6 +17,7 @@
       pageNeedsSlidesCapturePermission,
       postAgentLog,
       requestBackgroundDownload,
+      resetDownloadState,
     } = deps;
 
     let downloadRefreshTimer = 0;
@@ -267,7 +268,9 @@
       });
 
       panels.forEach((panel) => {
+        const badgeNode = panel.querySelector('.glassmoocs-download-badge');
         const contextNode = panel.querySelector('.glassmoocs-download-context');
+        const detailsNode = panel.querySelector('.glassmoocs-download-details');
         const progressNode = panel.querySelector(
           '.glassmoocs-download-progress',
         );
@@ -278,6 +281,9 @@
           '.glassmoocs-download-progress-label',
         );
         const statusNode = panel.querySelector('.glassmoocs-download-status');
+        const resetButton = panel.querySelector(
+          '[data-glassmoocs-download-action="reset"]',
+        );
         const collectButton = panel.querySelector(
           '[data-glassmoocs-download-action="course"]',
         );
@@ -297,25 +303,44 @@
           '[data-glassmoocs-download-action="grant-slides-capture"]',
         );
 
-        const contextLines = [];
-        if (pageContext?.courseName)
-          contextLines.push(`科目: ${pageContext.courseName}`);
-        if (pageContext?.lectureGroup)
-          contextLines.push(`区分: ${pageContext.lectureGroup}`);
-        if (pageContext?.lectureName)
-          contextLines.push(`講義: ${pageContext.lectureName}`);
-        if (pageContext?.pageTitle)
-          contextLines.push(`ページ: ${pageContext.pageTitle}`);
+        const assetCount = Array.isArray(pageContext?.assetCandidates)
+          ? pageContext.assetCandidates.length
+          : 0;
+        const hasLecture = Boolean(pageContext?.lectureUrl);
+        const hasCourse = Boolean(pageContext?.courseUrl);
+        const isIdle = !state || state.status === DOWNLOAD_STATUS.idle;
+        const hasTransientError = panel.dataset.glassmoocsPanelError === 'true';
 
-        if (contextNode) {
+        if (badgeNode instanceof HTMLElement) {
           setPanelNodeText(
-            contextNode,
-            contextLines.join(' / ') ||
-              '科目・講義情報を取得できませんでした。',
+            badgeNode,
+            assetCount > 0 ? `資料 ${assetCount}件` : 'このページ資料なし',
+          );
+          badgeNode.dataset.hasAssets = assetCount > 0 ? 'true' : 'false';
+        }
+
+        const contextLabel = normalizeText(
+          pageContext?.pageTitle ||
+            pageContext?.lectureName ||
+            pageContext?.courseName,
+          '講義ページ',
+        );
+        if (contextNode) {
+          setPanelNodeText(contextNode, contextLabel);
+          contextNode.setAttribute(
+            'title',
+            [
+              pageContext?.courseName,
+              pageContext?.lectureGroup,
+              pageContext?.lectureName,
+              pageContext?.pageTitle,
+            ]
+              .filter(Boolean)
+              .join(' / '),
           );
         }
 
-        if (statusNode) {
+        if (statusNode && (!isIdle || !hasTransientError)) {
           setPanelNodeText(
             statusNode,
             formatDownloadStateText(state, pageContext),
@@ -360,20 +385,37 @@
           );
         }
 
+        if (detailsNode instanceof HTMLElement) {
+          detailsNode.hidden = isIdle && !needsPermission && !hasTransientError;
+        }
+
+        if (resetButton instanceof HTMLButtonElement) {
+          resetButton.hidden = isIdle && !hasTransientError;
+          setPanelNodeText(resetButton, busy ? '中断' : 'クリア');
+        }
+
         if (permissionButton instanceof HTMLButtonElement) {
           permissionButton.disabled = busy || slidesCapturePermissionGranted;
         }
 
         if (collectButton instanceof HTMLButtonElement) {
-          collectButton.disabled = busy;
+          collectButton.disabled = busy || !hasCourse;
         }
 
         if (lectureButton instanceof HTMLButtonElement) {
-          lectureButton.disabled = busy;
+          lectureButton.disabled = busy || !hasLecture;
+          lectureButton.title = hasLecture
+            ? 'この回の全ページの資料をまとめて保存します'
+            : '講義ページを開いているときに利用できます';
         }
 
         if (pageButton instanceof HTMLButtonElement) {
-          pageButton.disabled = busy;
+          pageButton.disabled = busy || assetCount === 0;
+          pageButton.classList.toggle('primary', assetCount > 0);
+          pageButton.title =
+            assetCount > 0
+              ? `このページの資料 ${assetCount} 件を保存します`
+              : 'このページに保存対象の資料はありません';
         }
 
         debugPanelLog('download panel refreshed', {
@@ -485,9 +527,12 @@
 
     function setPanelBusy(panel, busy) {
       panel.dataset.glassmoocsDownloadBusy = busy ? 'true' : 'false';
-      panel
-        .querySelectorAll('button')
-        .forEach((button) => (button.disabled = busy));
+      panel.querySelectorAll('button').forEach((button) => {
+        if (button.dataset.glassmoocsDownloadAction === 'reset') {
+          return;
+        }
+        button.disabled = busy;
+      });
     }
 
     function toPanelActionErrorMessage(error) {
@@ -503,10 +548,18 @@
 
     async function runPanelAction(panel, action) {
       const statusNode = panel.querySelector('.glassmoocs-download-status');
+      const detailsNode = panel.querySelector('.glassmoocs-download-details');
+      const resetButton = panel.querySelector(
+        '[data-glassmoocs-download-action="reset"]',
+      );
       debugPanelLog('panel action run requested', {
         snapshot: getPanelDebugSnapshot(panel),
       });
+      delete panel.dataset.glassmoocsPanelError;
       setPanelBusy(panel, true);
+      if (detailsNode instanceof HTMLElement) {
+        detailsNode.hidden = false;
+      }
       if (statusNode) {
         statusNode.textContent = '資料保存を開始しています...';
       }
@@ -533,12 +586,52 @@
           },
           snapshot: getPanelDebugSnapshot(panel),
         });
+        panel.dataset.glassmoocsPanelError = 'true';
+        if (detailsNode instanceof HTMLElement) {
+          detailsNode.hidden = false;
+        }
+        if (resetButton instanceof HTMLButtonElement) {
+          resetButton.hidden = false;
+          setPanelNodeText(resetButton, 'クリア');
+        }
         if (statusNode) {
           statusNode.textContent = toPanelActionErrorMessage(error);
         }
       } finally {
         setPanelBusy(panel, false);
+        if (panel.dataset.glassmoocsPanelError === 'true') {
+          const pageContext = getCurrentPageContext(
+            document,
+            window.location.href,
+          );
+          const assetCount = Array.isArray(pageContext?.assetCandidates)
+            ? pageContext.assetCandidates.length
+            : 0;
+          const lectureButton = panel.querySelector(
+            '[data-glassmoocs-download-action="lecture"]',
+          );
+          const pageButton = panel.querySelector(
+            '[data-glassmoocs-download-action="page"]',
+          );
+          if (lectureButton instanceof HTMLButtonElement) {
+            lectureButton.disabled = !pageContext?.lectureUrl;
+          }
+          if (pageButton instanceof HTMLButtonElement) {
+            pageButton.disabled = assetCount === 0;
+          }
+        }
       }
+    }
+
+    function createActionButton(label, action, className = '') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className
+        ? `glassmoocs-download-button ${className}`
+        : 'glassmoocs-download-button';
+      button.dataset.glassmoocsDownloadAction = action;
+      button.textContent = label;
+      return button;
     }
 
     function createDownloadPanel() {
@@ -546,40 +639,93 @@
       const panel = document.createElement('section');
       panel.className = 'glassmoocs-download-panel';
       panel.dataset.glassmoocsDownloadPanel = 'true';
-      panel.innerHTML = `
-      <div class="glassmoocs-download-copy">
-        <p class="glassmoocs-download-eyebrow">GlassMOOCs Download</p>
-        <h2>授業資料を整理して保存</h2>
-        <p class="glassmoocs-download-context"></p>
-      </div>
-      <div class="glassmoocs-download-actions">
-        <button type="button" class="glassmoocs-download-button primary" data-glassmoocs-download-action="course">この科目を収集</button>
-        <button type="button" class="glassmoocs-download-button" data-glassmoocs-download-action="lecture">この回の資料を全部保存</button>
-        <button type="button" class="glassmoocs-download-button" data-glassmoocs-download-action="page">このページの資料を保存</button>
-      </div>
-      <div class="glassmoocs-download-permission" hidden>
-        <p class="glassmoocs-download-permission-title">Slides キャプチャ</p>
-        <p class="glassmoocs-download-permission-body">通常は不要ですが、高速エクスポートが失敗した場合は表示タブキャプチャのフォールバックを使います。</p>
-        <div class="glassmoocs-download-permission-actions">
-          <button type="button" class="glassmoocs-download-button" data-glassmoocs-download-action="grant-slides-capture">権限を許可する</button>
-        </div>
-        <p class="glassmoocs-download-permission-status"></p>
-      </div>
-      <div class="glassmoocs-download-progress" hidden>
-        <div class="glassmoocs-download-progress-track">
-          <div class="glassmoocs-download-progress-bar"></div>
-        </div>
-        <p class="glassmoocs-download-progress-label"></p>
-      </div>
-      <p class="glassmoocs-download-status"></p>
-    `;
 
-      const permissionButton = panel.querySelector(
-        '[data-glassmoocs-download-action="grant-slides-capture"]',
+      const bar = document.createElement('div');
+      bar.className = 'glassmoocs-download-bar';
+
+      const meta = document.createElement('div');
+      meta.className = 'glassmoocs-download-meta';
+
+      const badge = document.createElement('span');
+      badge.className = 'glassmoocs-download-badge';
+      badge.textContent = '資料を確認中';
+
+      const contextNode = document.createElement('span');
+      contextNode.className = 'glassmoocs-download-context';
+
+      meta.append(badge, contextNode);
+
+      const actions = document.createElement('div');
+      actions.className = 'glassmoocs-download-actions';
+      actions.append(
+        createActionButton('このページを保存', 'page', 'primary'),
+        createActionButton('この回を保存', 'lecture'),
+        createActionButton('この科目を収集', 'course'),
       );
-      const permissionStatusNode = panel.querySelector(
-        '.glassmoocs-download-permission-status',
+
+      bar.append(meta, actions);
+
+      const details = document.createElement('div');
+      details.className = 'glassmoocs-download-details';
+      details.hidden = true;
+
+      const permissionSection = document.createElement('div');
+      permissionSection.className = 'glassmoocs-download-permission';
+      permissionSection.hidden = true;
+
+      const permissionTitle = document.createElement('p');
+      permissionTitle.className = 'glassmoocs-download-permission-title';
+      permissionTitle.textContent = 'Slides キャプチャ';
+
+      const permissionBody = document.createElement('p');
+      permissionBody.className = 'glassmoocs-download-permission-body';
+      permissionBody.textContent =
+        '通常は不要ですが、高速エクスポートが失敗した場合は表示タブキャプチャのフォールバックを使います。';
+
+      const permissionActions = document.createElement('div');
+      permissionActions.className = 'glassmoocs-download-permission-actions';
+      const permissionButton = createActionButton(
+        '権限を許可する',
+        'grant-slides-capture',
       );
+      permissionActions.append(permissionButton);
+
+      const permissionStatusNode = document.createElement('p');
+      permissionStatusNode.className = 'glassmoocs-download-permission-status';
+
+      permissionSection.append(
+        permissionTitle,
+        permissionBody,
+        permissionActions,
+        permissionStatusNode,
+      );
+
+      const progress = document.createElement('div');
+      progress.className = 'glassmoocs-download-progress';
+      progress.hidden = true;
+
+      const progressTrack = document.createElement('div');
+      progressTrack.className = 'glassmoocs-download-progress-track';
+      const progressBar = document.createElement('div');
+      progressBar.className = 'glassmoocs-download-progress-bar';
+      progressTrack.append(progressBar);
+
+      const progressLabel = document.createElement('p');
+      progressLabel.className = 'glassmoocs-download-progress-label';
+      progress.append(progressTrack, progressLabel);
+
+      const statusRow = document.createElement('div');
+      statusRow.className = 'glassmoocs-download-status-row';
+
+      const statusNode = document.createElement('p');
+      statusNode.className = 'glassmoocs-download-status';
+
+      const resetButton = createActionButton('クリア', 'reset', 'subtle');
+      resetButton.hidden = true;
+
+      statusRow.append(statusNode, resetButton);
+      details.append(permissionSection, progress, statusRow);
+      panel.append(bar, details);
 
       panel.addEventListener(
         'click',
@@ -619,6 +765,22 @@
           }
 
           const action = button.dataset.glassmoocsDownloadAction;
+          if (action === 'reset') {
+            event.preventDefault();
+            event.stopPropagation();
+            delete panel.dataset.glassmoocsPanelError;
+            if (typeof resetDownloadState === 'function') {
+              resetDownloadState()
+                .catch(() => {})
+                .finally(() => {
+                  scheduleDownloadPanelRefresh();
+                });
+            } else {
+              scheduleDownloadPanelRefresh();
+            }
+            return;
+          }
+
           if (
             action !== 'course' &&
             action !== 'lecture' &&
@@ -650,13 +812,12 @@
         true,
       );
 
-      permissionButton?.addEventListener('click', async (event) => {
+      permissionButton.addEventListener('click', async (event) => {
         debugPanelLog('permission button click listener entered', {
           snapshot: getPanelDebugSnapshot(panel),
         });
         event.preventDefault();
         event.stopPropagation();
-        if (!(permissionStatusNode instanceof HTMLElement)) return;
         permissionButton.disabled = true;
         permissionStatusNode.textContent =
           '拡張機能の popup を開いて、Slides キャプチャ権限を許可してください。';

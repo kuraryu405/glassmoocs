@@ -27,6 +27,7 @@
   const MESSAGE_TYPES = {
     getDownloadState: 'glassmoocs:get-download-state',
     setDownloadState: 'glassmoocs:set-download-state',
+    resetDownloadState: 'glassmoocs:reset-download-state',
     downloadAssets: 'glassmoocs:download-assets',
     ...(DEBUG_LOGS_ENABLED
       ? {
@@ -2091,6 +2092,43 @@
     };
   }
 
+  async function resetDownloadState() {
+    const response = await runtimeSendMessage({
+      type: MESSAGE_TYPES.resetDownloadState,
+    });
+    if (response?.ok && response.state) {
+      return response.state;
+    }
+    return createIdleDownloadState();
+  }
+
+  function formatDownloadStatusLabel(status) {
+    switch (status) {
+      case DOWNLOAD_STATUS.collecting:
+        return '資料を収集中';
+      case DOWNLOAD_STATUS.downloading:
+        return 'ダウンロード中';
+      case DOWNLOAD_STATUS.rendering:
+        return 'スライドをPDF化中';
+      case DOWNLOAD_STATUS.printing:
+        return 'PDFを保存中';
+      case DOWNLOAD_STATUS.done:
+        return '保存完了';
+      case DOWNLOAD_STATUS.partialFailed:
+        return '一部失敗して完了';
+      case DOWNLOAD_STATUS.failed:
+        return '保存に失敗';
+      default:
+        return normalizeText(status, '待機中');
+    }
+  }
+
+  function formatDownloadJobTypeLabel(jobType) {
+    if (jobType === 'google_slides') return 'Google Slides';
+    if (jobType === 'direct_file') return 'ファイル';
+    return normalizeText(jobType);
+  }
+
   function formatDownloadStateText(state, context) {
     const candidateCount = Array.isArray(context?.assetCandidates)
       ? context.assetCandidates.length
@@ -2098,23 +2136,49 @@
 
     if (!state || state.status === DOWNLOAD_STATUS.idle) {
       return candidateCount > 0
-        ? `このページから ${candidateCount} 件の候補資料を保存できます。`
-        : 'このページで保存対象になりそうな資料はまだ見つかっていません。';
+        ? `このページに保存できる資料が ${candidateCount} 件あります。`
+        : 'このページに保存対象の資料は見つかっていません。';
     }
 
-    const lines = [
-      `状態: ${state.status}`,
-      state.courseName ? `科目: ${state.courseName}` : '',
-      state.activeItem ? `処理中: ${state.activeItem}` : '',
-      state.activeJobType ? `種別: ${state.activeJobType}` : '',
-      state.stage ? `段階: ${state.stage}` : '',
-      `残り: ${Array.isArray(state.pending) ? state.pending.length : 0}`,
-      `完了: ${Array.isArray(state.completed) ? state.completed.length : 0}`,
-      `失敗: ${Array.isArray(state.failed) ? state.failed.length : 0}`,
-      state.lastError ? `最新エラー: ${state.lastError}` : '',
-    ].filter(Boolean);
+    const pendingCount = Array.isArray(state.pending)
+      ? state.pending.length
+      : 0;
+    const completedCount = Array.isArray(state.completed)
+      ? state.completed.length
+      : 0;
+    const failedCount = Array.isArray(state.failed) ? state.failed.length : 0;
+    const statusLabel = formatDownloadStatusLabel(state.status);
+    const jobTypeLabel = formatDownloadJobTypeLabel(state.activeJobType);
 
-    return lines.join(' / ');
+    const summaryParts = [statusLabel];
+    if (state.activeItem) {
+      summaryParts.push(
+        jobTypeLabel
+          ? `${state.activeItem}（${jobTypeLabel}）`
+          : state.activeItem,
+      );
+    } else if (state.courseName) {
+      summaryParts.push(state.courseName);
+    }
+
+    const counts = [];
+    if (completedCount > 0 || state.status !== DOWNLOAD_STATUS.collecting) {
+      counts.push(`完了 ${completedCount}`);
+    }
+    if (pendingCount > 0) {
+      counts.push(`残り ${pendingCount}`);
+    }
+    if (failedCount > 0) {
+      counts.push(`失敗 ${failedCount}`);
+    }
+    if (counts.length > 0) {
+      summaryParts.push(counts.join(' / '));
+    }
+    if (state.lastError) {
+      summaryParts.push(`エラー: ${state.lastError}`);
+    }
+
+    return summaryParts.join(' · ');
   }
 
   function getDownloadProgress(state) {
@@ -2177,6 +2241,7 @@
           pageNeedsSlidesCapturePermission,
           postAgentLog,
           requestBackgroundDownload,
+          resetDownloadState,
         })
       : {
           handleCourseCollectionRequest() {
