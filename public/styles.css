@@ -151,6 +151,10 @@ html[data-glassmoocs-bg-state='ready'] .glassmoocs-bg-image {
   color: rgba(203, 213, 225, 0.65) !important;
 }
 
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal input[hidden] {
+  display: none !important;
+}
+
 .glassmoocs-bg-modal-actions {
   display: flex;
   flex-wrap: wrap;

@@ -128,7 +128,7 @@
     return { hasCustom: false, url: '' };
   }
 
-  function writeCachedMeta(url, hasExtensionStorage) {
+  function writeCachedMeta(url) {
     const normalized = typeof url === 'string' ? url.trim() : '';
     try {
       // 未移行状態と「明示的に背景なし」を区別するため、空でもメタを書き残す。
@@ -144,9 +144,6 @@
             url: '',
           };
       localStorage.setItem(BACKGROUND_CACHE_META_KEY, JSON.stringify(meta));
-      if (hasExtensionStorage) {
-        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
-      }
     } catch {
       // Ignore quota or privacy errors.
     }
@@ -281,8 +278,7 @@
   function applyBackgroundImage(rawUrl) {
     const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
     const root = document.documentElement;
-    const hasExtensionStorage = Boolean(getExtensionStorage());
-    writeCachedMeta(url, hasExtensionStorage);
+    writeCachedMeta(url);
 
     if (!url) {
       activeLoadToken += 1;
@@ -348,8 +344,13 @@
         (result) => {
           const stored = result?.[BACKGROUND_STORAGE_KEY];
           // 空文字 '' も「明示的に背景なし」として確定扱いし、
-          // 旧 localStorage キーから復活させない。
+          // 拡張ストレージ側で確定済みのときだけ旧 localStorage キーを掃除する。
           if (typeof stored === 'string') {
+            try {
+              localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+            } catch {
+              // Ignore page localStorage errors.
+            }
             callback(stored.trim());
             return;
           }
@@ -361,7 +362,24 @@
           } catch {
             legacyImage = '';
           }
-          callback(legacyImage.trim());
+          const normalizedLegacy = legacyImage.trim();
+          callback(normalizedLegacy);
+
+          // 未移行の旧背景が存在する場合は拡張ストレージへ移行し、
+          // 書き込み成功後にのみ旧 localStorage キーを削除する。
+          if (normalizedLegacy) {
+            storageSet(extensionStorage, {
+              [BACKGROUND_STORAGE_KEY]: normalizedLegacy,
+            })
+              .then(() => {
+                try {
+                  localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+                } catch {
+                  // Ignore page localStorage errors.
+                }
+              })
+              .catch(() => {});
+          }
         },
         () => {
           let legacyImage = '';
@@ -400,15 +418,19 @@
       } catch {
         // Ignore page localStorage errors.
       }
+    } else if (normalized) {
+      try {
+        localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+      } catch {
+        throw new Error(
+          '背景画像を保存できませんでした。画像サイズまたはブラウザの保存容量を確認してください。',
+        );
+      }
     } else {
       try {
-        if (normalized) {
-          localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-        } else {
-          localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
-        }
+        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
       } catch {
-        // Ignore quota errors on page localStorage.
+        throw new Error('背景画像の削除に失敗しました。');
       }
     }
 

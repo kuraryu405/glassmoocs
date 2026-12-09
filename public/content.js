@@ -660,15 +660,21 @@
       } catch {
         // Ignore page localStorage errors.
       }
+    } else if (normalized) {
+      try {
+        localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+      } catch {
+        return Promise.reject(
+          new Error(
+            '背景画像を保存できませんでした。画像サイズまたはブラウザの保存容量を確認してください。',
+          ),
+        );
+      }
     } else {
       try {
-        if (normalized) {
-          localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-        } else {
-          localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
-        }
+        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
       } catch {
-        // Ignore page localStorage errors.
+        return Promise.reject(new Error('背景画像の削除に失敗しました。'));
       }
     }
 
