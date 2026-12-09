@@ -1875,14 +1875,23 @@
 
   function createProgressReporter(courseName) {
     let lastSentAt = 0;
+    let latestError = '';
     return async (activeItem, lastError = '', force = false) => {
+      const normalizedError = normalizeText(lastError);
+      if (normalizedError) {
+        latestError = normalizedError;
+      }
       const now = Date.now();
-      if (!force && now - lastSentAt < COLLECT_PROGRESS_THROTTLE_MS) {
+      if (
+        !force &&
+        !normalizedError &&
+        now - lastSentAt < COLLECT_PROGRESS_THROTTLE_MS
+      ) {
         return;
       }
       lastSentAt = now;
       await setDownloadState(
-        createCollectingState(courseName, activeItem, lastError),
+        createCollectingState(courseName, activeItem, latestError),
       );
     };
   }
@@ -1891,16 +1900,29 @@
     const limit = Math.max(1, Math.min(concurrency, items.length || 1));
     const results = new Array(items.length);
     let nextIndex = 0;
+    let failed = false;
+    let firstError = null;
 
     async function runWorker() {
-      while (nextIndex < items.length) {
+      while (!failed && nextIndex < items.length) {
         const index = nextIndex;
         nextIndex += 1;
-        results[index] = await worker(items[index], index);
+        try {
+          results[index] = await worker(items[index], index);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            firstError = error;
+          }
+          return;
+        }
       }
     }
 
-    await Promise.all(Array.from({ length: limit }, () => runWorker()));
+    await Promise.allSettled(Array.from({ length: limit }, () => runWorker()));
+    if (failed) {
+      throw firstError;
+    }
     return results;
   }
 
@@ -1928,11 +1950,13 @@
         },
         AGENT_LOG_HYPOTHESES.page,
       );
+      const failure = `${lectureLabel}: lecture URL missing`;
+      await reportProgress(`講義を解析中: ${lectureLabel}`, failure, true);
       return {
         lectureName: lectureLabel,
         lectureGroup: normalizeText(lectureEntry?.groupName),
         assets: [],
-        failures: [`${lectureLabel}: lecture URL missing`],
+        failures: [failure],
       };
     }
 
@@ -1946,6 +1970,9 @@
     try {
       lectureDocInfo = await fetchDocument(lectureEntry.url);
     } catch (error) {
+      if (error?.code === 'canceled') {
+        throw error;
+      }
       postAgentLog(
         'content.js:collectLectureAssets',
         'lecture document fetch failed',
@@ -1956,13 +1983,13 @@
         },
         AGENT_LOG_HYPOTHESES.page,
       );
+      const failure = `${lectureLabel}: ${normalizeText(error?.message, 'fetch failed')}`;
+      await reportProgress(`講義を解析中: ${lectureLabel}`, failure, true);
       return {
         lectureName: lectureLabel,
         lectureGroup: normalizeText(lectureEntry?.groupName),
         assets: [],
-        failures: [
-          `${lectureLabel}: ${normalizeText(error?.message, 'fetch failed')}`,
-        ],
+        failures: [failure],
       };
     }
 
@@ -1987,10 +2014,8 @@
       pageEntries,
       pageConcurrency,
       async (pageEntry) => {
-        await reportProgress(
-          `${lectureName} / ${pageEntry.title || '資料ページ'}`,
-          normalizeText(options.lastError),
-        );
+        const pageLabel = `${lectureName} / ${pageEntry.title || '資料ページ'}`;
+        await reportProgress(pageLabel);
 
         let pageDocInfo = lectureDocInfo;
 
@@ -1998,9 +2023,14 @@
           try {
             pageDocInfo = await fetchDocument(pageEntry.url);
           } catch (error) {
+            if (error?.code === 'canceled') {
+              throw error;
+            }
+            const failure = `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`;
+            await reportProgress(pageLabel, failure, true);
             return {
               assets: [],
-              failure: `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`,
+              failure,
             };
           }
         }
@@ -2491,7 +2521,14 @@
 
       const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
       for (const node of changedNodes) {
-        if (node instanceof Element && !isExtensionOwnedNode(node)) {
+        if (node instanceof Element) {
+          if (!isExtensionOwnedNode(node)) {
+            return true;
+          }
+        } else if (
+          node.nodeType === Node.TEXT_NODE &&
+          normalizeText(node.nodeValue)
+        ) {
           return true;
         }
       }
