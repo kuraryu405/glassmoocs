@@ -1133,9 +1133,69 @@
     }
   }
 
+  let activeCollectionToken = 0;
+  let activeCollectionAbortController = null;
+  let activeCollectionInFlight = false;
+
+  function createCollectionCanceledError() {
+    const error = new Error('資料収集を中断しました。');
+    error.code = 'canceled';
+    return error;
+  }
+
+  function cancelActiveCollection() {
+    activeCollectionToken += 1;
+    activeCollectionInFlight = false;
+    if (activeCollectionAbortController) {
+      activeCollectionAbortController.abort();
+      activeCollectionAbortController = null;
+    }
+  }
+
+  function beginCollectionScope() {
+    cancelActiveCollection();
+    const token = ++activeCollectionToken;
+    activeCollectionInFlight = true;
+    activeCollectionAbortController =
+      typeof AbortController === 'function' ? new AbortController() : null;
+    return token;
+  }
+
+  function isCollectionScopeActive(token) {
+    return activeCollectionInFlight && token === activeCollectionToken;
+  }
+
+  function endCollectionScope(token) {
+    if (token !== activeCollectionToken) return;
+    activeCollectionInFlight = false;
+    activeCollectionAbortController = null;
+  }
+
   async function fetchDocument(rawUrl) {
+    const scopeToken = activeCollectionInFlight ? activeCollectionToken : 0;
+    const parentSignal = activeCollectionAbortController?.signal || null;
+    if (
+      scopeToken &&
+      (!isCollectionScopeActive(scopeToken) || parentSignal?.aborted)
+    ) {
+      throw createCollectionCanceledError();
+    }
+
     const controller =
       typeof AbortController === 'function' ? new AbortController() : null;
+    let canceledByParent = false;
+    const onParentAbort = () => {
+      canceledByParent = true;
+      controller?.abort();
+    };
+    if (parentSignal && controller) {
+      if (parentSignal.aborted) {
+        onParentAbort();
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+
     const timeoutId = controller
       ? window.setTimeout(() => {
           controller.abort();
@@ -1149,6 +1209,13 @@
         ...(controller ? { signal: controller.signal } : {}),
       });
     } catch (error) {
+      if (
+        canceledByParent ||
+        parentSignal?.aborted ||
+        (scopeToken && !isCollectionScopeActive(scopeToken))
+      ) {
+        throw createCollectionCanceledError();
+      }
       if (error?.name === 'AbortError') {
         throw new Error(`fetch timed out: ${FETCH_DOCUMENT_TIMEOUT_MS}ms`);
       }
@@ -1157,6 +1224,13 @@
       if (timeoutId) {
         window.clearTimeout(timeoutId);
       }
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    }
+
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
     }
 
     if (!response.ok) {
@@ -1164,6 +1238,10 @@
     }
 
     const html = await response.text();
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
+    }
+
     const parser = new DOMParser();
     const fetchedUrl =
       response.url || resolveAbsoluteUrl(rawUrl, window.location.href);
@@ -1634,6 +1712,13 @@
   }
 
   async function setDownloadState(nextState) {
+    if (
+      nextState?.status === DOWNLOAD_STATUS.collecting &&
+      !activeCollectionInFlight
+    ) {
+      return;
+    }
+
     try {
       await runtimeSendMessage({
         type: MESSAGE_TYPES.setDownloadState,
@@ -2093,6 +2178,7 @@
   }
 
   async function resetDownloadState() {
+    cancelActiveCollection();
     const response = await runtimeSendMessage({
       type: MESSAGE_TYPES.resetDownloadState,
     });
@@ -2100,6 +2186,13 @@
       return response.state;
     }
     return createIdleDownloadState();
+  }
+
+  async function clearStaleCollectingState() {
+    const state = await getDownloadState();
+    if (state?.status === DOWNLOAD_STATUS.collecting) {
+      await setDownloadState(createIdleDownloadState());
+    }
   }
 
   function formatDownloadStatusLabel(status) {
@@ -2227,15 +2320,20 @@
       ? downloadPanelFactory({
           AGENT_LOG_HYPOTHESES: DEBUG_LOGS_ENABLED ? AGENT_LOG_HYPOTHESES : {},
           DOWNLOAD_STATUS,
+          beginCollectionScope,
           buildCurrentPageDownloadPayload,
+          clearStaleCollectingState,
+          createCollectionCanceledError,
           createDebugLogContext,
           collectCourseAssetsFromCurrentPage,
           collectLectureAssetsFromCurrentPage,
+          endCollectionScope,
           formatDownloadStateText,
           getDownloadProgress,
           getCurrentPageContext,
           getDownloadState,
           getSlidesCapturePermissionState,
+          isCollectionScopeActive,
           normalizeText,
           openSlidesCapturePermissionWindow,
           pageNeedsSlidesCapturePermission,
@@ -2489,6 +2587,15 @@
           areaName === extensionStorage.areaName &&
           changes[DOWNLOAD_STATE_STORAGE_KEY]
         ) {
+          const nextDownloadState =
+            changes[DOWNLOAD_STATE_STORAGE_KEY].newValue;
+          if (
+            activeCollectionInFlight &&
+            (!nextDownloadState ||
+              nextDownloadState.status === DOWNLOAD_STATUS.idle)
+          ) {
+            cancelActiveCollection();
+          }
           scheduleDownloadPanelRefresh();
         }
       });
