@@ -2115,6 +2115,16 @@
     };
   }
 
+  function createCollectionFailedState(courseName, lastError) {
+    return {
+      ...createIdleDownloadState(),
+      status: DOWNLOAD_STATUS.failed,
+      courseName: normalizeText(courseName),
+      finishedAt: new Date().toISOString(),
+      lastError: normalizeText(lastError, '資料収集に失敗しました。'),
+    };
+  }
+
   async function collectLectureAssetsFromCurrentPage() {
     const currentContext = getCurrentPageContext(
       document,
@@ -2134,21 +2144,45 @@
       name: normalizeText(currentContext.lectureName, 'lecture'),
       url: currentContext.lectureUrl,
     };
-    const result = await collectLectureAssets(lectureEntry, {
-      courseName,
-      year: normalizeText(currentContext.year),
-    });
 
-    if (!result.assets.length) {
-      throw new Error('この回でダウンロード可能な資料が見つかりませんでした。');
+    try {
+      const result = await collectLectureAssets(lectureEntry, {
+        courseName,
+        year: normalizeText(currentContext.year),
+      });
+
+      if (!result.assets.length) {
+        const failureSummary =
+          result.failures[result.failures.length - 1] ||
+          'この回でダウンロード可能な資料が見つかりませんでした。';
+        await setDownloadState(
+          createCollectionFailedState(courseName, failureSummary),
+        );
+        throw new Error(
+          'この回でダウンロード可能な資料が見つかりませんでした。',
+        );
+      }
+
+      return {
+        courseName,
+        lectureName: result.lectureName,
+        assets: result.assets,
+        failures: result.failures,
+      };
+    } catch (error) {
+      if (error?.code !== 'canceled') {
+        const currentState = await getDownloadState();
+        if (currentState?.status === DOWNLOAD_STATUS.collecting) {
+          await setDownloadState(
+            createCollectionFailedState(
+              courseName,
+              normalizeText(error?.message, '資料収集に失敗しました。'),
+            ),
+          );
+        }
+      }
+      throw error;
     }
-
-    return {
-      courseName,
-      lectureName: result.lectureName,
-      assets: result.assets,
-      failures: result.failures,
-    };
   }
 
   async function collectCourseAssetsFromCurrentPage() {
@@ -2185,44 +2219,65 @@
       true,
     );
 
-    const lectureResults = await runWithConcurrency(
-      lectureEntries,
-      COLLECT_COURSE_LECTURE_CONCURRENCY,
-      (lectureEntry) =>
-        collectLectureAssets(lectureEntry, {
-          courseName,
-          year,
-          pageConcurrency: COLLECT_COURSE_PAGE_CONCURRENCY,
-          reportProgress,
-        }),
-    );
-
-    const seenUrls = new Set();
-    const assets = [];
-    const failures = [];
-
-    lectureResults.forEach((lectureResult) => {
-      if (!lectureResult) return;
-      failures.push(...lectureResult.failures);
-      lectureResult.assets.forEach((entry) => {
-        const dedupeKey = getAssetDedupeKey(entry);
-        if (!dedupeKey || seenUrls.has(dedupeKey)) return;
-        seenUrls.add(dedupeKey);
-        assets.push(entry);
-      });
-    });
-
-    if (!assets.length) {
-      throw new Error(
-        '科目配下にダウンロード可能な資料が見つかりませんでした。',
+    try {
+      const lectureResults = await runWithConcurrency(
+        lectureEntries,
+        COLLECT_COURSE_LECTURE_CONCURRENCY,
+        (lectureEntry) =>
+          collectLectureAssets(lectureEntry, {
+            courseName,
+            year,
+            pageConcurrency: COLLECT_COURSE_PAGE_CONCURRENCY,
+            reportProgress,
+          }),
       );
-    }
 
-    return {
-      courseName,
-      assets,
-      failures,
-    };
+      const seenUrls = new Set();
+      const assets = [];
+      const failures = [];
+
+      lectureResults.forEach((lectureResult) => {
+        if (!lectureResult) return;
+        failures.push(...lectureResult.failures);
+        lectureResult.assets.forEach((entry) => {
+          const dedupeKey = getAssetDedupeKey(entry);
+          if (!dedupeKey || seenUrls.has(dedupeKey)) return;
+          seenUrls.add(dedupeKey);
+          assets.push(entry);
+        });
+      });
+
+      if (!assets.length) {
+        const failureSummary =
+          failures[failures.length - 1] ||
+          '科目配下にダウンロード可能な資料が見つかりませんでした。';
+        await setDownloadState(
+          createCollectionFailedState(courseName, failureSummary),
+        );
+        throw new Error(
+          '科目配下にダウンロード可能な資料が見つかりませんでした。',
+        );
+      }
+
+      return {
+        courseName,
+        assets,
+        failures,
+      };
+    } catch (error) {
+      if (error?.code !== 'canceled') {
+        const currentState = await getDownloadState();
+        if (currentState?.status === DOWNLOAD_STATUS.collecting) {
+          await setDownloadState(
+            createCollectionFailedState(
+              courseName,
+              normalizeText(error?.message, '資料収集に失敗しました。'),
+            ),
+          );
+        }
+      }
+      throw error;
+    }
   }
 
   function formatDownloadStateText(state, context) {
