@@ -111,7 +111,7 @@ html[data-glassmoocs-bg-state='ready'] .glassmoocs-bg-image {
   color: #f8fafc;
 }
 
-.glassmoocs-bg-modal h3 {
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal h3 {
   margin: 0;
   font-size: 18px;
   color: #f8fafc !important;
@@ -125,14 +125,30 @@ html[data-glassmoocs-bg-state='ready'] .glassmoocs-bg-image {
   color: rgba(226, 232, 240, 0.85);
 }
 
-.glassmoocs-bg-modal input[type='url'] {
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal input[type='url'] {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid rgba(255, 255, 255, 0.24) !important;
   border-radius: 10px !important;
-  background: rgba(255, 255, 255, 0.08) !important;
+  background-color: rgba(255, 255, 255, 0.08) !important;
   color: #ffffff !important;
   font-size: 13px;
+}
+
+:root
+  .glassmoocs-bg-modal-backdrop
+  .glassmoocs-bg-modal
+  input[type='url']:focus {
+  border-color: #38bdf8 !important;
+  background-color: rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+}
+
+:root
+  .glassmoocs-bg-modal-backdrop
+  .glassmoocs-bg-modal
+  input[type='url']::placeholder {
+  color: rgba(203, 213, 225, 0.65) !important;
 }
 
 .glassmoocs-bg-modal-actions {

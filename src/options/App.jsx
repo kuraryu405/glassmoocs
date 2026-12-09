@@ -73,8 +73,9 @@ export default function App() {
   function handleDrop(event) {
     event.preventDefault();
     setDraggingFile(false);
+    if (backgroundProcessing) return;
     const file = event.dataTransfer?.files?.[0];
-    if (file && file.type.startsWith('image/')) {
+    if (file) {
       handleBackgroundFileSelect(file);
     }
   }
@@ -393,9 +394,16 @@ export default function App() {
                 }
                 onDragOver={(event) => {
                   event.preventDefault();
-                  setDraggingFile(true);
+                  if (!backgroundProcessing) {
+                    setDraggingFile(true);
+                  }
                 }}
-                onDragLeave={() => setDraggingFile(false)}
+                onDragLeave={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget)) {
+                    return;
+                  }
+                  setDraggingFile(false);
+                }}
                 onDrop={handleDrop}
               >
                 <div className="background-dropzone-copy">
@@ -507,7 +515,7 @@ export default function App() {
             type="button"
             className="save-button"
             onClick={handleSave}
-            disabled={loading || !isDirty}
+            disabled={loading || backgroundProcessing || !isDirty}
           >
             {isDirty ? '保存する' : '保存済み'}
           </button>

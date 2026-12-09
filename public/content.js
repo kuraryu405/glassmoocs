@@ -599,6 +599,10 @@
   }
 
   function setBackground() {
+    if (globalThis.__glassmoocsBackgroundBooted) {
+      return;
+    }
+
     const controller = getBackgroundController();
     if (controller?.refreshBackgroundImage) {
       controller.refreshBackgroundImage();
@@ -612,7 +616,12 @@
         [BACKGROUND_STORAGE_KEY],
         (result) => {
           const syncImage = result[BACKGROUND_STORAGE_KEY];
-          if (typeof syncImage === 'string' && syncImage.trim()) {
+          if (typeof syncImage === 'string') {
+            try {
+              localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+            } catch {
+              // Ignore page localStorage errors.
+            }
             applyBackgroundImage(syncImage.trim());
             return;
           }
@@ -641,22 +650,28 @@
     }
 
     const normalized = typeof value === 'string' ? value.trim() : '';
-    try {
-      if (normalized && !normalized.startsWith('data:')) {
-        localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-      } else {
-        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
-      }
-    } catch {
-      // Ignore page localStorage errors.
-    }
-
     const extensionStorage = getExtensionStorage();
     if (extensionStorage) {
       storageSet(extensionStorage, {
         [BACKGROUND_STORAGE_KEY]: normalized,
       });
+      try {
+        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+      } catch {
+        // Ignore page localStorage errors.
+      }
+    } else {
+      try {
+        if (normalized) {
+          localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+        } else {
+          localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore page localStorage errors.
+      }
     }
+
     applyBackgroundImage(normalized);
     return Promise.resolve(normalized);
   }
@@ -678,7 +693,16 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  let activeBackgroundModalCleanup = null;
+
   function closeBackgroundModal() {
+    if (typeof activeBackgroundModalCleanup === 'function') {
+      const cleanup = activeBackgroundModalCleanup;
+      activeBackgroundModalCleanup = null;
+      cleanup();
+      return;
+    }
+
     const existing = document.querySelector(
       '[data-glassmoocs-bg-modal="true"]',
     );
@@ -692,7 +716,7 @@
       '[data-glassmoocs-bg-modal="true"]',
     );
     if (existing) {
-      existing.remove();
+      closeBackgroundModal();
       return;
     }
     if (!document.body) return;
@@ -756,31 +780,45 @@
     saveButton.className = 'glassmoocs-bg-modal-button primary';
     saveButton.textContent = 'URLを適用';
 
+    let modalClosed = false;
+    let modalOpToken = 0;
+
+    const setModalBusy = (busy) => {
+      uploadButton.disabled = busy;
+      clearButton.disabled = busy;
+      saveButton.disabled = busy;
+      urlInput.disabled = busy;
+    };
+
     const onKeyDown = (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        cleanup();
+        closeBackgroundModal();
       }
     };
 
-    const cleanup = () => {
+    activeBackgroundModalCleanup = () => {
+      modalClosed = true;
+      modalOpToken += 1;
       window.removeEventListener('keydown', onKeyDown, true);
-      closeBackgroundModal();
+      backdrop.remove();
     };
 
     backdrop.addEventListener('click', (event) => {
       if (event.target === backdrop) {
-        cleanup();
+        closeBackgroundModal();
       }
     });
-    cancelButton.addEventListener('click', cleanup);
+    cancelButton.addEventListener('click', closeBackgroundModal);
 
     uploadButton.addEventListener('click', () => {
+      if (uploadButton.disabled) return;
       fileInput.click();
     });
 
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
+      fileInput.value = '';
       if (!file) return;
       if (!controller?.optimizeBackgroundFile) {
         status.textContent =
@@ -788,26 +826,48 @@
         return;
       }
 
+      const opToken = ++modalOpToken;
+      setModalBusy(true);
       status.textContent = '画像を最適化しています...';
       try {
         const result = await controller.optimizeBackgroundFile(file);
+        if (modalClosed || opToken !== modalOpToken) return;
         await saveBackgroundValue(result.dataUrl);
+        if (modalClosed || opToken !== modalOpToken) return;
         urlInput.value = '';
         status.textContent = `適用しました（${formatByteSize(result.originalBytes)} → ${formatByteSize(result.optimizedBytes)}）`;
       } catch (error) {
+        if (modalClosed || opToken !== modalOpToken) return;
         status.textContent = normalizeText(
           error?.message,
           '画像の読み込みに失敗しました。',
         );
       } finally {
-        fileInput.value = '';
+        if (!modalClosed && opToken === modalOpToken) {
+          setModalBusy(false);
+        }
       }
     });
 
     clearButton.addEventListener('click', async () => {
-      await saveBackgroundValue('');
-      urlInput.value = '';
-      status.textContent = '背景をクリアしました。';
+      const opToken = ++modalOpToken;
+      setModalBusy(true);
+      try {
+        await saveBackgroundValue('');
+        if (modalClosed || opToken !== modalOpToken) return;
+        urlInput.value = '';
+        status.textContent = '背景をクリアしました。';
+      } catch (error) {
+        if (modalClosed || opToken !== modalOpToken) return;
+        status.textContent = normalizeText(
+          error?.message,
+          '背景のクリアに失敗しました。',
+        );
+      } finally {
+        if (!modalClosed && opToken === modalOpToken) {
+          setModalBusy(false);
+        }
+      }
     });
 
     saveButton.addEventListener('click', async () => {
@@ -822,9 +882,25 @@
           'http:// または https:// の URL を入力してください。';
         return;
       }
-      await saveBackgroundValue(nextUrl);
-      status.textContent = 'URL を適用しました。';
-      cleanup();
+
+      const opToken = ++modalOpToken;
+      setModalBusy(true);
+      try {
+        await saveBackgroundValue(nextUrl);
+        if (modalClosed || opToken !== modalOpToken) return;
+        status.textContent = 'URL を適用しました。';
+        closeBackgroundModal();
+      } catch (error) {
+        if (modalClosed || opToken !== modalOpToken) return;
+        status.textContent = normalizeText(
+          error?.message,
+          '背景 URL の保存に失敗しました。',
+        );
+      } finally {
+        if (!modalClosed && opToken === modalOpToken) {
+          setModalBusy(false);
+        }
+      }
     });
 
     urlInput.addEventListener('keydown', (event) => {

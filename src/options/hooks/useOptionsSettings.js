@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   createDefaultSettings,
   DEFAULT_TAB_COLORS,
@@ -29,6 +29,7 @@ export function useOptionsSettings() {
   const [backgroundUrl, setBackgroundUrl] = useState('');
   const [backgroundUploadInfo, setBackgroundUploadInfo] = useState('');
   const [backgroundProcessing, setBackgroundProcessing] = useState(false);
+  const backgroundUploadTokenRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [recording, setRecording] = useState(null);
   const [tabDetailsOpen, setTabDetailsOpen] = useState(false);
@@ -148,6 +149,7 @@ export function useOptionsSettings() {
       await saveSettings(normalizedSettings);
       await saveBackgroundImage(backgroundUrl);
       setErrors([]);
+      setBackgroundUploadInfo('');
       setSavedMessage('直前の変更を保存しました。');
       setLastSavedSnapshot(
         createSettingsSnapshot(normalizedSettings, backgroundUrl),
@@ -198,6 +200,8 @@ export function useOptionsSettings() {
   }
 
   function handleBackgroundUrlChange(event) {
+    backgroundUploadTokenRef.current += 1;
+    setBackgroundProcessing(false);
     setBackgroundUrl(event.target.value);
     setBackgroundUploadInfo('');
     clearFeedback();
@@ -206,17 +210,21 @@ export function useOptionsSettings() {
   async function handleBackgroundFileSelect(file) {
     if (!file) return;
 
+    const token = backgroundUploadTokenRef.current + 1;
+    backgroundUploadTokenRef.current = token;
     setBackgroundProcessing(true);
     setBackgroundUploadInfo('画像を最適化しています...');
     clearFeedback();
 
     try {
       const optimized = await optimizeBackgroundImageFile(file);
+      if (token !== backgroundUploadTokenRef.current) return;
       setBackgroundUrl(optimized.dataUrl);
       setBackgroundUploadInfo(
         `ローカル画像を最適化しました（${optimized.width}×${optimized.height} / ${formatByteSize(optimized.originalBytes)} → ${formatByteSize(optimized.optimizedBytes)}）。保存するとオフラインでも即表示されます。`,
       );
     } catch (error) {
+      if (token !== backgroundUploadTokenRef.current) return;
       setBackgroundUploadInfo('');
       setErrors([
         error instanceof Error && error.message
@@ -224,11 +232,15 @@ export function useOptionsSettings() {
           : '画像ファイルの読み込みに失敗しました。',
       ]);
     } finally {
-      setBackgroundProcessing(false);
+      if (token === backgroundUploadTokenRef.current) {
+        setBackgroundProcessing(false);
+      }
     }
   }
 
   function clearBackgroundImage() {
+    backgroundUploadTokenRef.current += 1;
+    setBackgroundProcessing(false);
     setBackgroundUrl('');
     setBackgroundUploadInfo('');
     clearFeedback();
@@ -239,6 +251,8 @@ export function useOptionsSettings() {
       return;
     }
 
+    backgroundUploadTokenRef.current += 1;
+    setBackgroundProcessing(false);
     setSettings(createDefaultSettings());
     setBackgroundUrl('');
     setBackgroundUploadInfo('');

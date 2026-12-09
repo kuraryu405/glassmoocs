@@ -146,10 +146,6 @@ function storageSet(storage, values) {
   return callStorageArea(storage, 'set', values).then(() => {});
 }
 
-function storageRemove(storage, keys) {
-  return callStorageArea(storage, 'remove', keys).then(() => {});
-}
-
 export function isMacLike() {
   return /Mac|iPhone|iPad|iPod/i.test(
     navigator.platform || navigator.userAgent || '',
@@ -436,23 +432,25 @@ export async function saveBackgroundImage(value) {
   const extensionStorage = getExtensionStorage();
 
   if (extensionStorage) {
-    if (normalized) {
-      await storageSet(extensionStorage, {
-        [BACKGROUND_IMAGE_STORAGE_KEY]: normalized,
-      });
-    } else {
-      await storageRemove(extensionStorage, [BACKGROUND_IMAGE_STORAGE_KEY]);
+    // 空文字も明示的に保存し、content 側が旧 localStorage キーへフォールバックして
+    // 削除済み背景を復活させないようにする。
+    await storageSet(extensionStorage, {
+      [BACKGROUND_IMAGE_STORAGE_KEY]: normalized,
+    });
+    try {
+      localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+    } catch {
+      // Ignore localStorage errors when extension storage holds the value.
     }
+    return;
   }
 
-  try {
-    if (normalized && !normalized.startsWith('data:')) {
-      localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-    } else {
-      localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore localStorage quota errors when extension storage is available.
+  // 拡張ストレージがない環境（Vite dev server 等）では localStorage が唯一の永続先のため、
+  // data: 画像も含めて保存する。
+  if (normalized) {
+    localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+  } else {
+    localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
   }
 }
 

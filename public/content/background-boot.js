@@ -95,27 +95,6 @@
     });
   }
 
-  function storageRemove(storage, keys) {
-    return new Promise((resolve, reject) => {
-      try {
-        if (storage.promiseBased) {
-          storage.area.remove(keys).then(resolve, reject);
-          return;
-        }
-        storage.area.remove(keys, () => {
-          const error = globalThis.chrome?.runtime?.lastError;
-          if (error) {
-            reject(new Error(error.message));
-            return;
-          }
-          resolve();
-        });
-      } catch (error) {
-        reject(error);
-      }
-    });
-  }
-
   function readCachedMeta() {
     try {
       const raw = localStorage.getItem(BACKGROUND_CACHE_META_KEY);
@@ -149,21 +128,25 @@
     return { hasCustom: false, url: '' };
   }
 
-  function writeCachedMeta(url) {
+  function writeCachedMeta(url, hasExtensionStorage) {
     const normalized = typeof url === 'string' ? url.trim() : '';
     try {
-      if (!normalized) {
-        localStorage.removeItem(BACKGROUND_CACHE_META_KEY);
-        return;
-      }
-
+      // 未移行状態と「明示的に背景なし」を区別するため、空でもメタを書き残す。
       // data: URL は storage.local 側にのみ保持し、MOOCs オリジンの
-      // localStorage 枠を圧迫しない。hasCustom フラグだけ同期読込に使う。
-      const meta = {
-        hasCustom: true,
-        url: normalized.startsWith('data:') ? '' : normalized,
-      };
+      // localStorage 枠を圧迫しない。
+      const meta = normalized
+        ? {
+            hasCustom: true,
+            url: normalized.startsWith('data:') ? '' : normalized,
+          }
+        : {
+            hasCustom: false,
+            url: '',
+          };
       localStorage.setItem(BACKGROUND_CACHE_META_KEY, JSON.stringify(meta));
+      if (hasExtensionStorage) {
+        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+      }
     } catch {
       // Ignore quota or privacy errors.
     }
@@ -261,8 +244,22 @@
     if (pendingBodyMount) return;
     pendingBodyMount = true;
 
+    let settled = false;
+    let observer = null;
+
+    const cleanup = () => {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      document.removeEventListener('DOMContentLoaded', onReady);
+    };
+
     const onReady = () => {
+      if (settled) return;
+      settled = true;
       pendingBodyMount = false;
+      cleanup();
       if (currentUrl) {
         mountImageIntoLayer(currentUrl, activeLoadToken);
       }
@@ -273,26 +270,19 @@
       return;
     }
 
-    const observer = new MutationObserver(() => {
+    observer = new MutationObserver(() => {
       if (!document.body) return;
-      observer.disconnect();
       onReady();
     });
     observer.observe(document.documentElement, { childList: true });
-    document.addEventListener(
-      'DOMContentLoaded',
-      () => {
-        observer.disconnect();
-        onReady();
-      },
-      { once: true },
-    );
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
   }
 
   function applyBackgroundImage(rawUrl) {
     const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
     const root = document.documentElement;
-    writeCachedMeta(url);
+    const hasExtensionStorage = Boolean(getExtensionStorage());
+    writeCachedMeta(url, hasExtensionStorage);
 
     if (!url) {
       activeLoadToken += 1;
@@ -317,9 +307,23 @@
       document.body.style.removeProperty('background-attachment');
     }
 
-    if (currentUrl === url && root.dataset.glassmoocsBgState === 'ready') {
-      ensureLayerElement();
-      return;
+    const bgState = root.dataset.glassmoocsBgState;
+    if (currentUrl === url && (bgState === 'ready' || bgState === 'loading')) {
+      if (!document.body) {
+        scheduleBodyMount();
+        return;
+      }
+
+      const existingLayer = document.querySelector(LAYER_SELECTOR);
+      const existingImg = existingLayer?.querySelector(
+        'img.glassmoocs-bg-image',
+      );
+      if (
+        existingImg instanceof HTMLImageElement &&
+        existingImg.dataset.glassmoocsSrc === url
+      ) {
+        return;
+      }
     }
 
     currentUrl = url;
@@ -343,7 +347,9 @@
         [BACKGROUND_STORAGE_KEY],
         (result) => {
           const stored = result?.[BACKGROUND_STORAGE_KEY];
-          if (typeof stored === 'string' && stored.trim()) {
+          // 空文字 '' も「明示的に背景なし」として確定扱いし、
+          // 旧 localStorage キーから復活させない。
+          if (typeof stored === 'string') {
             callback(stored.trim());
             return;
           }
@@ -385,23 +391,25 @@
     const extensionStorage = getExtensionStorage();
 
     if (extensionStorage) {
-      if (normalized) {
-        await storageSet(extensionStorage, {
-          [BACKGROUND_STORAGE_KEY]: normalized,
-        });
-      } else {
-        await storageRemove(extensionStorage, [BACKGROUND_STORAGE_KEY]);
-      }
-    }
-
-    try {
-      if (normalized && !normalized.startsWith('data:')) {
-        localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-      } else {
+      // クリア時は remove ではなく空文字 '' を保存し、旧キーへのフォールバックを防ぐ。
+      await storageSet(extensionStorage, {
+        [BACKGROUND_STORAGE_KEY]: normalized,
+      });
+      try {
         localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+      } catch {
+        // Ignore page localStorage errors.
       }
-    } catch {
-      // Ignore quota errors on page localStorage.
+    } else {
+      try {
+        if (normalized) {
+          localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+        } else {
+          localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore quota errors on page localStorage.
+      }
     }
 
     applyBackgroundImage(normalized);
