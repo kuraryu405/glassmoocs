@@ -560,39 +560,17 @@
     }
   }
 
-  function readBackgroundImage(callback) {
-    const extensionStorage = getExtensionStorage();
-
-    if (extensionStorage) {
-      storageGet(
-        extensionStorage,
-        [BACKGROUND_STORAGE_KEY],
-        (result) => {
-          const syncImage = result[BACKGROUND_STORAGE_KEY];
-          if (typeof syncImage === 'string' && syncImage.trim()) {
-            callback(syncImage.trim());
-            return;
-          }
-
-          const legacyImage =
-            localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '';
-          callback(legacyImage.trim());
-        },
-        () => {
-          const legacyImage =
-            localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '';
-          callback(legacyImage.trim());
-        },
-      );
-      return;
-    }
-
-    const legacyImage =
-      localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '';
-    callback(legacyImage.trim());
+  function getBackgroundController() {
+    return globalThis.__glassmoocsBackgroundController || null;
   }
 
   function applyBackgroundImage(url) {
+    const controller = getBackgroundController();
+    if (controller?.applyBackgroundImage) {
+      controller.applyBackgroundImage(url);
+      return;
+    }
+
     if (!document.body) return;
     if (!url) {
       document.documentElement.dataset.glassmoocsBackground = 'none';
@@ -609,11 +587,6 @@
     );
     document.body.style.setProperty('background-size', 'cover', 'important');
     document.body.style.setProperty(
-      'background-attachment',
-      'fixed',
-      'important',
-    );
-    document.body.style.setProperty(
       'background-position',
       'center',
       'important',
@@ -626,9 +599,247 @@
   }
 
   function setBackground() {
-    readBackgroundImage((savedImage) => {
-      applyBackgroundImage(savedImage);
+    const controller = getBackgroundController();
+    if (controller?.refreshBackgroundImage) {
+      controller.refreshBackgroundImage();
+      return;
+    }
+
+    const extensionStorage = getExtensionStorage();
+    if (extensionStorage) {
+      storageGet(
+        extensionStorage,
+        [BACKGROUND_STORAGE_KEY],
+        (result) => {
+          const syncImage = result[BACKGROUND_STORAGE_KEY];
+          if (typeof syncImage === 'string' && syncImage.trim()) {
+            applyBackgroundImage(syncImage.trim());
+            return;
+          }
+          const legacyImage =
+            localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '';
+          applyBackgroundImage(legacyImage.trim());
+        },
+        () => {
+          const legacyImage =
+            localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '';
+          applyBackgroundImage(legacyImage.trim());
+        },
+      );
+      return;
+    }
+
+    const legacyImage =
+      localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '';
+    applyBackgroundImage(legacyImage.trim());
+  }
+
+  function saveBackgroundValue(value) {
+    const controller = getBackgroundController();
+    if (controller?.saveBackgroundImage) {
+      return controller.saveBackgroundImage(value);
+    }
+
+    const normalized = typeof value === 'string' ? value.trim() : '';
+    try {
+      if (normalized && !normalized.startsWith('data:')) {
+        localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+      } else {
+        localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore page localStorage errors.
+    }
+
+    const extensionStorage = getExtensionStorage();
+    if (extensionStorage) {
+      storageSet(extensionStorage, {
+        [BACKGROUND_STORAGE_KEY]: normalized,
+      });
+    }
+    applyBackgroundImage(normalized);
+    return Promise.resolve(normalized);
+  }
+
+  function isValidBackgroundUrl(value) {
+    if (!value) return true;
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function formatByteSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function closeBackgroundModal() {
+    const existing = document.querySelector(
+      '[data-glassmoocs-bg-modal="true"]',
+    );
+    if (existing) {
+      existing.remove();
+    }
+  }
+
+  function toggleBackgroundModal() {
+    const existing = document.querySelector(
+      '[data-glassmoocs-bg-modal="true"]',
+    );
+    if (existing) {
+      existing.remove();
+      return;
+    }
+    if (!document.body) return;
+
+    const controller = getBackgroundController();
+    const currentUrl = controller?.getCurrentBackgroundUrl?.() || '';
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'glassmoocs-bg-modal-backdrop';
+    backdrop.dataset.glassmoocsBgModal = 'true';
+
+    const dialog = document.createElement('div');
+    dialog.className = 'glassmoocs-bg-modal';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', '背景画像の設定');
+
+    const title = document.createElement('h3');
+    title.textContent = '背景画像を設定';
+
+    const desc = document.createElement('p');
+    desc.textContent =
+      '画像 URL を入力するか、端末の画像を選択できます（ローカル画像は自動で軽量化して保存されます）。';
+
+    const urlInput = document.createElement('input');
+    urlInput.type = 'url';
+    urlInput.placeholder = 'https://example.com/background.jpg';
+    urlInput.value = currentUrl.startsWith('data:') ? '' : currentUrl;
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/*';
+    fileInput.hidden = true;
+
+    const status = document.createElement('p');
+    status.className = 'glassmoocs-bg-modal-status';
+    status.textContent = currentUrl.startsWith('data:')
+      ? 'ローカル画像を適用中です。'
+      : '';
+
+    const actions = document.createElement('div');
+    actions.className = 'glassmoocs-bg-modal-actions';
+
+    const uploadButton = document.createElement('button');
+    uploadButton.type = 'button';
+    uploadButton.className = 'glassmoocs-bg-modal-button';
+    uploadButton.textContent = '画像ファイルを選択';
+
+    const clearButton = document.createElement('button');
+    clearButton.type = 'button';
+    clearButton.className = 'glassmoocs-bg-modal-button';
+    clearButton.textContent = '背景を消す';
+
+    const cancelButton = document.createElement('button');
+    cancelButton.type = 'button';
+    cancelButton.className = 'glassmoocs-bg-modal-button';
+    cancelButton.textContent = '閉じる';
+
+    const saveButton = document.createElement('button');
+    saveButton.type = 'button';
+    saveButton.className = 'glassmoocs-bg-modal-button primary';
+    saveButton.textContent = 'URLを適用';
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cleanup();
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      closeBackgroundModal();
+    };
+
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) {
+        cleanup();
+      }
     });
+    cancelButton.addEventListener('click', cleanup);
+
+    uploadButton.addEventListener('click', () => {
+      fileInput.click();
+    });
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      if (!controller?.optimizeBackgroundFile) {
+        status.textContent =
+          'ローカル画像の変換に対応していません。URL を入力してください。';
+        return;
+      }
+
+      status.textContent = '画像を最適化しています...';
+      try {
+        const result = await controller.optimizeBackgroundFile(file);
+        await saveBackgroundValue(result.dataUrl);
+        urlInput.value = '';
+        status.textContent = `適用しました（${formatByteSize(result.originalBytes)} → ${formatByteSize(result.optimizedBytes)}）`;
+      } catch (error) {
+        status.textContent = normalizeText(
+          error?.message,
+          '画像の読み込みに失敗しました。',
+        );
+      } finally {
+        fileInput.value = '';
+      }
+    });
+
+    clearButton.addEventListener('click', async () => {
+      await saveBackgroundValue('');
+      urlInput.value = '';
+      status.textContent = '背景をクリアしました。';
+    });
+
+    saveButton.addEventListener('click', async () => {
+      const nextUrl = urlInput.value.trim();
+      if (!nextUrl) {
+        status.textContent =
+          'URL を入力するか、「背景を消す」を押してください。';
+        return;
+      }
+      if (!isValidBackgroundUrl(nextUrl)) {
+        status.textContent =
+          'http:// または https:// の URL を入力してください。';
+        return;
+      }
+      await saveBackgroundValue(nextUrl);
+      status.textContent = 'URL を適用しました。';
+      cleanup();
+    });
+
+    urlInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        saveButton.click();
+      }
+    });
+
+    actions.append(uploadButton, clearButton, cancelButton, saveButton);
+    dialog.append(title, desc, urlInput, fileInput, status, actions);
+    backdrop.append(dialog);
+    document.body.append(backdrop);
+    window.addEventListener('keydown', onKeyDown, true);
+    urlInput.focus();
   }
 
   function isBackgroundShortcut(event) {
@@ -641,27 +852,7 @@
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
-
-    const url = prompt(
-      '背景画像のURLを入力:',
-      localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY) || '',
-    );
-
-    if (url) {
-      const normalized = url.trim();
-      if (!normalized) return;
-
-      localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-
-      const extensionStorage = getExtensionStorage();
-      if (extensionStorage) {
-        storageSet(extensionStorage, {
-          [BACKGROUND_STORAGE_KEY]: normalized,
-        });
-      }
-
-      applyBackgroundImage(normalized);
-    }
+    toggleBackgroundModal();
   }
 
   function injectSubmitBridge() {

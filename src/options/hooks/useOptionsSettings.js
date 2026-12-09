@@ -18,13 +18,17 @@ import {
 } from '../constants.js';
 import {
   createSettingsSnapshot,
+  formatByteSize,
   normalizeSettingsForOptions,
+  optimizeBackgroundImageFile,
   validateBackgroundUrl,
 } from '../utils.js';
 
 export function useOptionsSettings() {
   const [settings, setSettings] = useState(createDefaultSettings);
   const [backgroundUrl, setBackgroundUrl] = useState('');
+  const [backgroundUploadInfo, setBackgroundUploadInfo] = useState('');
+  const [backgroundProcessing, setBackgroundProcessing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [recording, setRecording] = useState(null);
   const [tabDetailsOpen, setTabDetailsOpen] = useState(false);
@@ -195,11 +199,38 @@ export function useOptionsSettings() {
 
   function handleBackgroundUrlChange(event) {
     setBackgroundUrl(event.target.value);
+    setBackgroundUploadInfo('');
     clearFeedback();
+  }
+
+  async function handleBackgroundFileSelect(file) {
+    if (!file) return;
+
+    setBackgroundProcessing(true);
+    setBackgroundUploadInfo('画像を最適化しています...');
+    clearFeedback();
+
+    try {
+      const optimized = await optimizeBackgroundImageFile(file);
+      setBackgroundUrl(optimized.dataUrl);
+      setBackgroundUploadInfo(
+        `ローカル画像を最適化しました（${optimized.width}×${optimized.height} / ${formatByteSize(optimized.originalBytes)} → ${formatByteSize(optimized.optimizedBytes)}）。保存するとオフラインでも即表示されます。`,
+      );
+    } catch (error) {
+      setBackgroundUploadInfo('');
+      setErrors([
+        error instanceof Error && error.message
+          ? error.message
+          : '画像ファイルの読み込みに失敗しました。',
+      ]);
+    } finally {
+      setBackgroundProcessing(false);
+    }
   }
 
   function clearBackgroundImage() {
     setBackgroundUrl('');
+    setBackgroundUploadInfo('');
     clearFeedback();
   }
 
@@ -210,6 +241,7 @@ export function useOptionsSettings() {
 
     setSettings(createDefaultSettings());
     setBackgroundUrl('');
+    setBackgroundUploadInfo('');
     clearFeedback();
     setRecording(null);
     setTabDetailsOpen(false);
@@ -226,6 +258,8 @@ export function useOptionsSettings() {
   return {
     settings,
     backgroundUrl,
+    backgroundUploadInfo,
+    backgroundProcessing,
     loading,
     recording,
     tabDetailsOpen,
@@ -244,6 +278,7 @@ export function useOptionsSettings() {
     setTabTheme,
     resetTabColors,
     handleBackgroundUrlChange,
+    handleBackgroundFileSelect,
     clearBackgroundImage,
     resetDefaults,
     handleSave,

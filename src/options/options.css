@@ -1013,6 +1013,41 @@ h1 {
   gap: 14px;
 }
 
+.background-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 16px;
+  background: var(--paper-soft);
+  transition:
+    border-color 0.2s ease,
+    background 0.2s ease;
+}
+
+.background-dropzone.dragging {
+  border-color: var(--teal);
+  background: #edf5f1;
+}
+
+.background-dropzone-copy {
+  display: grid;
+  gap: 4px;
+}
+
+.background-dropzone-copy strong {
+  color: var(--ink);
+  font-size: 15px;
+}
+
+.background-dropzone-copy small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 .background-scene-card {
   gap: 14px;
   padding: 14px;
@@ -1036,16 +1071,41 @@ h1 {
     );
 }
 
+.background-scene.active {
+  background: radial-gradient(
+    circle at top,
+    #1e293b 0%,
+    #0f172a 62%,
+    #020617 100%
+  );
+}
+
+.background-scene-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.background-scene-img.ready {
+  opacity: 1;
+}
+
 .background-scene::after {
   position: absolute;
   inset: 0;
-  background:
-    linear-gradient(rgba(255, 255, 255, 0.08), rgba(22, 50, 47, 0.26)),
-    var(--background-preview-url);
-  background-position: center;
-  background-size: cover;
+  background: linear-gradient(
+    180deg,
+    rgba(15, 23, 42, 0.24),
+    rgba(15, 23, 42, 0.42)
+  );
   opacity: 0;
   transition: opacity 0.2s ease;
+  pointer-events: none;
   content: '';
 }
 
@@ -1332,7 +1392,8 @@ h1 {
   .shortcut-recorder,
   .toggle-card,
   .detail-disclosure,
-  .shortcut-callout {
+  .shortcut-callout,
+  .background-dropzone {
     grid-template-columns: 1fr;
     flex-direction: column;
     align-items: flex-start;

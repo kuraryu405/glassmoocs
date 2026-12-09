@@ -257,7 +257,11 @@
     // DL 系ハンドラが stub 化して保存だけ失敗する。
     await scriptingExecuteScript({
       target: { tabId: activeTab.id },
-      files: ['content/download-panel.js', 'content.js'],
+      files: [
+        'content/background-boot.js',
+        'content/download-panel.js',
+        'content.js',
+      ],
     });
     return true;
   }

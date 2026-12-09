@@ -445,10 +445,14 @@ export async function saveBackgroundImage(value) {
     }
   }
 
-  if (normalized) {
-    localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
-  } else {
-    localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+  try {
+    if (normalized && !normalized.startsWith('data:')) {
+      localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, normalized);
+    } else {
+      localStorage.removeItem(LEGACY_BACKGROUND_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore localStorage quota errors when extension storage is available.
   }
 }
 
