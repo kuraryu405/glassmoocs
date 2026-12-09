@@ -678,9 +678,29 @@
       return panel;
     }
 
-    function injectDownloadControls() {
-      const pageContext = getCurrentPageContext(document, window.location.href);
+    function buildContextSignature(pageContext) {
+      if (!pageContext) return '';
+      const assets = Array.isArray(pageContext.assetCandidates)
+        ? pageContext.assetCandidates
+        : [];
+      return [
+        normalizeText(pageContext.courseUrl),
+        normalizeText(pageContext.lectureUrl),
+        normalizeText(pageContext.pageUrl),
+        normalizeText(pageContext.courseName),
+        normalizeText(pageContext.lectureGroup),
+        normalizeText(pageContext.lectureName),
+        normalizeText(pageContext.pageTitle),
+        assets.map((item) => normalizeText(item?.url)).join('|'),
+      ].join('::');
+    }
+
+    function injectDownloadControls(precomputedPageContext = null) {
+      const pageContext =
+        precomputedPageContext ||
+        getCurrentPageContext(document, window.location.href);
       let panel = document.querySelector('.glassmoocs-download-panel');
+      const isNewPanel = !panel;
 
       debugPanelLog('injectDownloadControls called', {
         hasPageContext: !!pageContext,
@@ -715,7 +735,11 @@
       const anchor = getDownloadPanelAnchor();
       mountDownloadPanel(panel, anchor);
 
-      scheduleDownloadPanelRefresh();
+      const nextSignature = buildContextSignature(pageContext);
+      if (isNewPanel || panel.dataset.glassmoocsContextSig !== nextSignature) {
+        panel.dataset.glassmoocsContextSig = nextSignature;
+        scheduleDownloadPanelRefresh();
+      }
     }
 
     return {

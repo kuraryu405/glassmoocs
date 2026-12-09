@@ -755,17 +755,41 @@
 
       textarea.parentElement.appendChild(counter);
 
-      const update = () => {
-        const count = countGraphemes(textarea.value);
+      let frameId = 0;
+      let lastValue = null;
 
-        counter.textContent = `${count} chars`;
-        counter.style.opacity = count > 0 ? '1' : '0';
+      const applyUpdate = () => {
+        frameId = 0;
+        if (textarea.value === lastValue) return;
+        lastValue = textarea.value;
+
+        const count = countGraphemes(textarea.value);
+        const nextText = `${count} chars`;
+        if (counter.textContent !== nextText) {
+          counter.textContent = nextText;
+        }
+        const nextOpacity = count > 0 ? '1' : '0';
+        if (counter.style.opacity !== nextOpacity) {
+          counter.style.opacity = nextOpacity;
+        }
+
+        const prevHeight = textarea.style.height;
         textarea.style.height = 'auto';
-        textarea.style.height = `${textarea.scrollHeight + 5}px`;
+        const nextHeight = `${textarea.scrollHeight + 5}px`;
+        if (nextHeight !== prevHeight) {
+          textarea.style.height = nextHeight;
+        } else {
+          textarea.style.height = prevHeight;
+        }
       };
 
-      textarea.addEventListener('input', update);
-      update();
+      const scheduleUpdate = () => {
+        if (frameId) return;
+        frameId = requestAnimationFrame(applyUpdate);
+      };
+
+      textarea.addEventListener('input', scheduleUpdate);
+      applyUpdate();
     });
   }
 
@@ -824,6 +848,7 @@
 
   function resetTabDecoration(link) {
     delete link.dataset.glassmoocsTabKind;
+    delete link.dataset.glassmoocsTabSig;
     link.style.removeProperty('--glassmoocs-tab-color');
     link.style.removeProperty('--glassmoocs-tab-soft');
     link.style.removeProperty('--glassmoocs-tab-text');
@@ -833,22 +858,39 @@
   }
 
   function decorateTabs() {
-    document.documentElement.dataset.glassmoocsTabMode =
-      settings.colorTabsEnabled ? settings.tabColorMode : 'off';
+    const nextMode = settings.colorTabsEnabled ? settings.tabColorMode : 'off';
+    if (document.documentElement.dataset.glassmoocsTabMode !== nextMode) {
+      document.documentElement.dataset.glassmoocsTabMode = nextMode;
+    }
 
     getNumberTabLinks().forEach((link) => {
-      resetTabDecoration(link);
-
-      if (!settings.colorTabsEnabled) return;
+      if (!settings.colorTabsEnabled) {
+        if (link.dataset.glassmoocsTabSig || link.dataset.glassmoocsTabKind) {
+          resetTabDecoration(link);
+        }
+        return;
+      }
 
       const title = link.getAttribute('title') || '';
       const combinedText = `${title} ${link.textContent || ''}`;
       const kind = getTabKind(combinedText);
 
-      if (!kind || !TAB_TYPES[kind]) return;
+      if (!kind || !TAB_TYPES[kind]) {
+        if (link.dataset.glassmoocsTabSig || link.dataset.glassmoocsTabKind) {
+          resetTabDecoration(link);
+        }
+        return;
+      }
 
       const color = settings.tabColors?.[kind] || DEFAULT_TAB_COLORS[kind];
+      const nextSig = `${nextMode}:${kind}:${color}`;
+      if (link.dataset.glassmoocsTabSig === nextSig) {
+        return;
+      }
+
+      resetTabDecoration(link);
       link.dataset.glassmoocsTabKind = kind;
+      link.dataset.glassmoocsTabSig = nextSig;
       link.style.setProperty('--glassmoocs-tab-color', color);
       link.style.setProperty(
         '--glassmoocs-tab-soft',
@@ -858,8 +900,6 @@
         '--glassmoocs-tab-text',
         toAlphaColor(color, 0.92),
       );
-
-      if (settings.tabColorMode === MODE_FULL) return;
     });
   }
 
@@ -1828,10 +1868,54 @@
     };
   }
 
+  const COLLECT_PAGE_CONCURRENCY = 4;
+  const COLLECT_COURSE_LECTURE_CONCURRENCY = 3;
+  const COLLECT_COURSE_PAGE_CONCURRENCY = 2;
+  const COLLECT_PROGRESS_THROTTLE_MS = 250;
+
+  function createProgressReporter(courseName) {
+    let lastSentAt = 0;
+    return async (activeItem, lastError = '', force = false) => {
+      const now = Date.now();
+      if (!force && now - lastSentAt < COLLECT_PROGRESS_THROTTLE_MS) {
+        return;
+      }
+      lastSentAt = now;
+      await setDownloadState(
+        createCollectingState(courseName, activeItem, lastError),
+      );
+    };
+  }
+
+  async function runWithConcurrency(items, concurrency, worker) {
+    const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+    const results = new Array(items.length);
+    let nextIndex = 0;
+
+    async function runWorker() {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index], index);
+      }
+    }
+
+    await Promise.all(Array.from({ length: limit }, () => runWorker()));
+    return results;
+  }
+
   async function collectLectureAssets(lectureEntry, options = {}) {
     const courseName = normalizeText(options.courseName, 'course');
     const year = normalizeText(options.year);
     const lectureLabel = normalizeText(lectureEntry?.name, 'lecture');
+    const pageConcurrency =
+      Number.isInteger(options.pageConcurrency) && options.pageConcurrency > 0
+        ? options.pageConcurrency
+        : COLLECT_PAGE_CONCURRENCY;
+    const reportProgress =
+      typeof options.reportProgress === 'function'
+        ? options.reportProgress
+        : createProgressReporter(courseName);
 
     if (!lectureEntry?.url) {
       postAgentLog(
@@ -1852,12 +1936,10 @@
       };
     }
 
-    await setDownloadState(
-      createCollectingState(
-        courseName,
-        `講義を解析中: ${lectureLabel}`,
-        normalizeText(options.lastError),
-      ),
+    await reportProgress(
+      `講義を解析中: ${lectureLabel}`,
+      normalizeText(options.lastError),
+      !options.reportProgress,
     );
 
     let lectureDocInfo;
@@ -1900,72 +1982,87 @@
       lectureDocInfo.url,
       lectureEntry,
     );
+
+    const pageResults = await runWithConcurrency(
+      pageEntries,
+      pageConcurrency,
+      async (pageEntry) => {
+        await reportProgress(
+          `${lectureName} / ${pageEntry.title || '資料ページ'}`,
+          normalizeText(options.lastError),
+        );
+
+        let pageDocInfo = lectureDocInfo;
+
+        if (!isSameDocumentUrl(pageEntry.url, lectureDocInfo.url)) {
+          try {
+            pageDocInfo = await fetchDocument(pageEntry.url);
+          } catch (error) {
+            return {
+              assets: [],
+              failure: `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`,
+            };
+          }
+        }
+
+        const pageTitle = normalizeText(
+          pageEntry.title ||
+            extractPageTitle(
+              pageDocInfo.document,
+              parseMoocsUrl(pageDocInfo.url),
+            ),
+          lectureName,
+        );
+
+        const pageAssets = extractAssetCandidates(
+          pageDocInfo.document,
+          pageDocInfo.url,
+          {
+            courseName,
+            year,
+            lectureGroup,
+            lectureName,
+            pageTitle,
+          },
+        );
+        postAgentLog(
+          'content.js:collectLectureAssets',
+          'page asset candidates extracted',
+          {
+            lectureName,
+            lectureGroup,
+            pageTitle,
+            pageUrl: normalizeText(pageDocInfo.url),
+            assetCount: pageAssets.length,
+            assets: pageAssets.map((candidate) => ({
+              kind: normalizeText(candidate.kind),
+              filename: normalizeText(candidate.filename),
+              source: normalizeText(candidate.source),
+              url: normalizeText(candidate.url),
+            })),
+          },
+          AGENT_LOG_HYPOTHESES.page,
+        );
+
+        return {
+          pageTitle,
+          assets: pageAssets,
+          failure: '',
+        };
+      },
+    );
+
     const seenUrls = new Set();
     const assets = [];
     const failures = [];
 
-    for (const pageEntry of pageEntries) {
-      await setDownloadState(
-        createCollectingState(
-          courseName,
-          `${lectureName} / ${pageEntry.title || '資料ページ'}`,
-          failures[failures.length - 1] || '',
-        ),
-      );
-
-      let pageDocInfo = lectureDocInfo;
-
-      if (!isSameDocumentUrl(pageEntry.url, lectureDocInfo.url)) {
-        try {
-          pageDocInfo = await fetchDocument(pageEntry.url);
-        } catch (error) {
-          failures.push(
-            `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`,
-          );
-          continue;
-        }
+    pageResults.forEach((result) => {
+      if (!result) return;
+      if (result.failure) {
+        failures.push(result.failure);
+        return;
       }
-
-      const pageTitle = normalizeText(
-        pageEntry.title ||
-          extractPageTitle(
-            pageDocInfo.document,
-            parseMoocsUrl(pageDocInfo.url),
-          ),
-        lectureName,
-      );
-
-      const pageAssets = extractAssetCandidates(
-        pageDocInfo.document,
-        pageDocInfo.url,
-        {
-          courseName,
-          year,
-          lectureGroup,
-          lectureName,
-          pageTitle,
-        },
-      );
-      postAgentLog(
-        'content.js:collectLectureAssets',
-        'page asset candidates extracted',
-        {
-          lectureName,
-          lectureGroup,
-          pageTitle,
-          pageUrl: normalizeText(pageDocInfo.url),
-          assetCount: pageAssets.length,
-          assets: pageAssets.map((candidate) => ({
-            kind: normalizeText(candidate.kind),
-            filename: normalizeText(candidate.filename),
-            source: normalizeText(candidate.source),
-            url: normalizeText(candidate.url),
-          })),
-        },
-        AGENT_LOG_HYPOTHESES.page,
-      );
-
-      pageAssets.forEach((entry) => {
+      result.assets.forEach((entry) => {
         const dedupeKey = getAssetDedupeKey(entry);
         if (!dedupeKey || seenUrls.has(dedupeKey)) return;
         seenUrls.add(dedupeKey);
@@ -1975,10 +2072,10 @@
           year,
           lectureGroup,
           lectureName,
-          pageTitle,
+          pageTitle: result.pageTitle,
         });
       });
-    }
+    });
 
     return {
       lectureName,
@@ -2051,24 +2148,31 @@
       throw new Error('科目配下の講義一覧を取得できませんでした。');
     }
 
-    await setDownloadState(
-      createCollectingState(
-        courseName,
-        `講義一覧を取得: ${lectureEntries.length} 件`,
-      ),
+    const reportProgress = createProgressReporter(courseName);
+    await reportProgress(
+      `講義一覧を取得: ${lectureEntries.length} 件`,
+      '',
+      true,
+    );
+
+    const lectureResults = await runWithConcurrency(
+      lectureEntries,
+      COLLECT_COURSE_LECTURE_CONCURRENCY,
+      (lectureEntry) =>
+        collectLectureAssets(lectureEntry, {
+          courseName,
+          year,
+          pageConcurrency: COLLECT_COURSE_PAGE_CONCURRENCY,
+          reportProgress,
+        }),
     );
 
     const seenUrls = new Set();
     const assets = [];
     const failures = [];
 
-    for (const lectureEntry of lectureEntries) {
-      const lectureResult = await collectLectureAssets(lectureEntry, {
-        courseName,
-        year,
-        lastError: failures[failures.length - 1] || '',
-      });
-
+    lectureResults.forEach((lectureResult) => {
+      if (!lectureResult) return;
       failures.push(...lectureResult.failures);
       lectureResult.assets.forEach((entry) => {
         const dedupeKey = getAssetDedupeKey(entry);
@@ -2076,7 +2180,7 @@
         seenUrls.add(dedupeKey);
         assets.push(entry);
       });
-    }
+    });
 
     if (!assets.length) {
       throw new Error(
@@ -2208,7 +2312,7 @@
 
   function injectDownloadControls() {
     const pageContext = getCurrentPageContext(document, window.location.href);
-    injectDownloadControlsBase();
+    injectDownloadControlsBase(pageContext);
     if (pageContext) {
       maybeAutoTriggerDebugDownload(pageContext);
     }
@@ -2367,6 +2471,34 @@
     });
   }
 
+  function isExtensionOwnedNode(node) {
+    if (!(node instanceof Element)) return false;
+    return Boolean(
+      node.matches(
+        '.glassmoocs-download-panel, .glassmoocs-char-counter, [data-glassmoocs-bg-layer="true"], [data-glassmoocs-bg-modal="true"]',
+      ) ||
+      node.closest(
+        '.glassmoocs-download-panel, [data-glassmoocs-bg-layer="true"], [data-glassmoocs-bg-modal="true"]',
+      ),
+    );
+  }
+
+  function hasRelevantPageMutation(mutations) {
+    for (const mutation of mutations) {
+      if (isExtensionOwnedNode(mutation.target)) {
+        continue;
+      }
+
+      const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
+      for (const node of changedNodes) {
+        if (node instanceof Element && !isExtensionOwnedNode(node)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function init() {
     readSettings((loadedSettings) => {
       settings = loadedSettings;
@@ -2383,7 +2515,10 @@
     window.addEventListener(SUBMIT_SUCCESS_EVENT, handleSubmitSuccess);
     window.addEventListener('load', scheduleEnhancements);
 
-    const observer = new MutationObserver(scheduleEnhancements);
+    const observer = new MutationObserver((mutations) => {
+      if (!hasRelevantPageMutation(mutations)) return;
+      scheduleEnhancements();
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
