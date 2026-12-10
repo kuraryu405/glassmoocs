@@ -314,21 +314,55 @@
     downloadPageButton.disabled = disabled;
   }
 
+  function formatStatusLabel(status) {
+    switch (status) {
+      case 'collecting':
+        return '資料を収集中';
+      case 'downloading':
+        return 'ダウンロード中';
+      case 'rendering':
+        return 'スライドをPDF化中';
+      case 'printing':
+        return 'PDFを保存中';
+      case 'done':
+        return '保存完了';
+      case 'partial_failed':
+        return '一部失敗して完了';
+      case 'failed':
+        return '保存に失敗';
+      default:
+        return normalizeText(status, '待機中');
+    }
+  }
+
+  function formatJobTypeLabel(jobType) {
+    if (jobType === 'google_slides') return 'Google Slides';
+    if (jobType === 'direct_file') return 'ファイル';
+    return normalizeText(jobType);
+  }
+
   function formatState(state) {
     if (!state || state.status === 'idle') {
       return '待機中です。';
     }
 
+    const pendingCount = Array.isArray(state.pending)
+      ? state.pending.length
+      : 0;
+    const completedCount = Array.isArray(state.completed)
+      ? state.completed.length
+      : 0;
+    const failedCount = Array.isArray(state.failed) ? state.failed.length : 0;
+    const jobTypeLabel = formatJobTypeLabel(state.activeJobType);
+
     const parts = [
-      `状態: ${state.status}`,
+      formatStatusLabel(state.status),
       state.courseName ? `科目: ${state.courseName}` : '',
-      state.activeItem ? `処理中: ${state.activeItem}` : '',
-      state.activeJobType ? `種別: ${state.activeJobType}` : '',
-      state.stage ? `段階: ${state.stage}` : '',
-      `残り: ${Array.isArray(state.pending) ? state.pending.length : 0}`,
-      `完了: ${Array.isArray(state.completed) ? state.completed.length : 0}`,
-      `失敗: ${Array.isArray(state.failed) ? state.failed.length : 0}`,
-      state.lastError ? `最新エラー: ${state.lastError}` : '',
+      state.activeItem
+        ? `処理中: ${state.activeItem}${jobTypeLabel ? `（${jobTypeLabel}）` : ''}`
+        : '',
+      `完了 ${completedCount} / 残り ${pendingCount}${failedCount > 0 ? ` / 失敗 ${failedCount}` : ''}`,
+      state.lastError ? `エラー: ${state.lastError}` : '',
     ].filter(Boolean);
 
     return parts.join('\n');

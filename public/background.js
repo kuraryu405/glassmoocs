@@ -1214,9 +1214,9 @@
   }
 
   // 起動直後の recover と初回 queueDownloads の saveState 競合を防ぐ。
-  const startupReady = recoverStateOnStartup().catch(() => {
-    saveState(createIdleState()).catch(() => {});
-  });
+  const startupReady = recoverStateOnStartup().catch(() =>
+    saveState(createIdleState()).catch(() => {}),
+  );
 
   async function saveState(nextState) {
     const normalized = normalizeState(nextState);
@@ -2814,8 +2814,12 @@
   }
 
   async function queueDownloads(payload) {
+    const currentNonce = ++queueNonce;
     // 起動直後の recover 書き込みと競合させない。
     await startupReady;
+    if (currentNonce !== queueNonce) {
+      return;
+    }
     const debugLogContext = normalizeDebugLogContext(
       payload?.debugLogContext,
       AGENT_LOG_SESSION_ID,
@@ -2840,7 +2844,6 @@
 
     const startedAt = new Date().toISOString();
     const pending = entries.map(summarizeEntry);
-    const currentNonce = ++queueNonce;
     postAgentLog(
       'background.js:queueDownloads',
       'download queue initialized',
@@ -3153,7 +3156,8 @@
 
     if (type === MESSAGE_TYPES.getState) {
       // 読み取り専用。loadState() は前面化検知で中断副作用を持つため使わない。
-      loadStateRaw()
+      startupReady
+        .then(() => loadStateRaw())
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({
@@ -3165,7 +3169,14 @@
     }
 
     if (type === MESSAGE_TYPES.setState) {
-      saveState(message?.state)
+      const requestNonce = queueNonce;
+      startupReady
+        .then(() => {
+          if (requestNonce !== queueNonce) {
+            return loadStateRaw();
+          }
+          return saveState(message?.state);
+        })
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({
@@ -3177,13 +3188,19 @@
     }
 
     if (type === MESSAGE_TYPES.resetState) {
-      queueNonce += 1;
+      const resetNonce = ++queueNonce;
       const closingTabIds = [...activeSlidesTabIds];
       activeSlidesTabIds.clear();
       closingTabIds.forEach((tabId) => {
         closeTabQuietly(tabId).catch(() => {});
       });
-      saveState(createIdleState())
+      startupReady
+        .then(() => {
+          if (resetNonce !== queueNonce) {
+            return loadStateRaw();
+          }
+          return saveState(createIdleState());
+        })
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({

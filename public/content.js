@@ -27,6 +27,7 @@
   const MESSAGE_TYPES = {
     getDownloadState: 'glassmoocs:get-download-state',
     setDownloadState: 'glassmoocs:set-download-state',
+    resetDownloadState: 'glassmoocs:reset-download-state',
     downloadAssets: 'glassmoocs:download-assets',
     ...(DEBUG_LOGS_ENABLED
       ? {
@@ -1405,9 +1406,72 @@
     }
   }
 
-  async function fetchDocument(rawUrl) {
+  let activeCollectionToken = 0;
+  let activeCollectionAbortController = null;
+  let activeCollectionInFlight = false;
+
+  function createCollectionCanceledError() {
+    const error = new Error('資料収集を中断しました。');
+    error.code = 'canceled';
+    return error;
+  }
+
+  function cancelActiveCollection() {
+    activeCollectionToken += 1;
+    activeCollectionInFlight = false;
+    if (activeCollectionAbortController) {
+      activeCollectionAbortController.abort();
+      activeCollectionAbortController = null;
+    }
+  }
+
+  function beginCollectionScope() {
+    cancelActiveCollection();
+    const token = ++activeCollectionToken;
+    activeCollectionInFlight = true;
+    activeCollectionAbortController =
+      typeof AbortController === 'function' ? new AbortController() : null;
+    return token;
+  }
+
+  function isCollectionScopeActive(token) {
+    return activeCollectionInFlight && token === activeCollectionToken;
+  }
+
+  function endCollectionScope(token) {
+    if (token !== activeCollectionToken) return;
+    activeCollectionInFlight = false;
+    activeCollectionAbortController = null;
+  }
+
+  async function fetchDocument(rawUrl, scopeToken = 0) {
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
+    }
+
+    const parentSignal =
+      scopeToken && scopeToken === activeCollectionToken
+        ? activeCollectionAbortController?.signal || null
+        : null;
+    if (parentSignal?.aborted) {
+      throw createCollectionCanceledError();
+    }
+
     const controller =
       typeof AbortController === 'function' ? new AbortController() : null;
+    let canceledByParent = false;
+    const onParentAbort = () => {
+      canceledByParent = true;
+      controller?.abort();
+    };
+    if (parentSignal && controller) {
+      if (parentSignal.aborted) {
+        onParentAbort();
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+
     const timeoutId = controller
       ? window.setTimeout(() => {
           controller.abort();
@@ -1421,6 +1485,13 @@
         ...(controller ? { signal: controller.signal } : {}),
       });
     } catch (error) {
+      if (
+        canceledByParent ||
+        parentSignal?.aborted ||
+        (scopeToken && !isCollectionScopeActive(scopeToken))
+      ) {
+        throw createCollectionCanceledError();
+      }
       if (error?.name === 'AbortError') {
         throw new Error(`fetch timed out: ${FETCH_DOCUMENT_TIMEOUT_MS}ms`);
       }
@@ -1429,6 +1500,13 @@
       if (timeoutId) {
         window.clearTimeout(timeoutId);
       }
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    }
+
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
     }
 
     if (!response.ok) {
@@ -1436,6 +1514,10 @@
     }
 
     const html = await response.text();
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
+    }
+
     const parser = new DOMParser();
     const fetchedUrl =
       response.url || resolveAbsoluteUrl(rawUrl, window.location.href);
@@ -1905,7 +1987,17 @@
     };
   }
 
-  async function setDownloadState(nextState) {
+  async function setDownloadState(nextState, scopeToken = 0) {
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      return;
+    }
+    if (
+      nextState?.status === DOWNLOAD_STATUS.collecting &&
+      !activeCollectionInFlight
+    ) {
+      return;
+    }
+
     try {
       await runtimeSendMessage({
         type: MESSAGE_TYPES.setDownloadState,
@@ -1932,14 +2024,23 @@
     return createIdleDownloadState();
   }
 
-  async function resolveCourseName(courseUrl, fallbackName) {
+  async function resolveCourseName(courseUrl, fallbackName, scopeToken = 0) {
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
+    }
     if (!courseUrl) return normalizeText(fallbackName, 'course');
 
     try {
-      const { document: courseDocument, url } = await fetchDocument(courseUrl);
+      const { document: courseDocument, url } = await fetchDocument(
+        courseUrl,
+        scopeToken,
+      );
       const resolved = extractCourseName(courseDocument, parseMoocsUrl(url));
       return normalizeText(resolved, normalizeText(fallbackName, 'course'));
-    } catch {
+    } catch (error) {
+      if (error?.code === 'canceled') {
+        throw error;
+      }
       return normalizeText(fallbackName, 'course');
     }
   }
@@ -2045,7 +2146,7 @@
       );
     }
   }
-  async function buildCurrentPageDownloadPayload() {
+  async function buildCurrentPageDownloadPayload(scopeToken = 0) {
     const pageContext = getCurrentPageContext(document, window.location.href);
     if (!pageContext) {
       postAgentLog(
@@ -2059,9 +2160,18 @@
       throw new Error('現在のページ情報を取得できませんでした。');
     }
 
+    await setDownloadState(
+      createCollectingState(
+        normalizeText(pageContext.courseName, 'course'),
+        'ページ資料を確認中...',
+      ),
+      scopeToken,
+    );
+
     const courseName = await resolveCourseName(
       pageContext.courseUrl,
       pageContext.courseName,
+      scopeToken,
     );
     const year = normalizeText(pageContext.year);
     const lectureGroup = normalizeText(pageContext.lectureGroup);
@@ -2105,6 +2215,11 @@
     const courseName = normalizeText(options.courseName, 'course');
     const year = normalizeText(options.year);
     const lectureLabel = normalizeText(lectureEntry?.name, 'lecture');
+    const scopeToken = options.scopeToken || 0;
+
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
+    }
 
     if (!lectureEntry?.url) {
       postAgentLog(
@@ -2131,12 +2246,16 @@
         `講義を解析中: ${lectureLabel}`,
         normalizeText(options.lastError),
       ),
+      scopeToken,
     );
 
     let lectureDocInfo;
     try {
-      lectureDocInfo = await fetchDocument(lectureEntry.url);
+      lectureDocInfo = await fetchDocument(lectureEntry.url, scopeToken);
     } catch (error) {
+      if (error?.code === 'canceled') {
+        throw error;
+      }
       postAgentLog(
         'content.js:collectLectureAssets',
         'lecture document fetch failed',
@@ -2178,20 +2297,28 @@
     const failures = [];
 
     for (const pageEntry of pageEntries) {
+      if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+        throw createCollectionCanceledError();
+      }
+
       await setDownloadState(
         createCollectingState(
           courseName,
           `${lectureName} / ${pageEntry.title || '資料ページ'}`,
           failures[failures.length - 1] || '',
         ),
+        scopeToken,
       );
 
       let pageDocInfo = lectureDocInfo;
 
       if (!isSameDocumentUrl(pageEntry.url, lectureDocInfo.url)) {
         try {
-          pageDocInfo = await fetchDocument(pageEntry.url);
+          pageDocInfo = await fetchDocument(pageEntry.url, scopeToken);
         } catch (error) {
+          if (error?.code === 'canceled') {
+            throw error;
+          }
           failures.push(
             `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`,
           );
@@ -2261,7 +2388,7 @@
     };
   }
 
-  async function collectLectureAssetsFromCurrentPage() {
+  async function collectLectureAssetsFromCurrentPage(scopeToken = 0) {
     const currentContext = getCurrentPageContext(
       document,
       window.location.href,
@@ -2270,9 +2397,18 @@
       throw new Error('講義ページを特定できませんでした。');
     }
 
+    await setDownloadState(
+      createCollectingState(
+        normalizeText(currentContext.courseName, 'course'),
+        '講義情報を確認中...',
+      ),
+      scopeToken,
+    );
+
     const courseName = await resolveCourseName(
       currentContext.courseUrl,
       currentContext.courseName,
+      scopeToken,
     );
     const lectureEntry = {
       id: `lecture-current-${normalizeText(currentContext.lectureUrl)}`,
@@ -2283,7 +2419,12 @@
     const result = await collectLectureAssets(lectureEntry, {
       courseName,
       year: normalizeText(currentContext.year),
+      scopeToken,
     });
+
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
+    }
 
     if (!result.assets.length) {
       throw new Error('この回でダウンロード可能な資料が見つかりませんでした。');
@@ -2297,7 +2438,7 @@
     };
   }
 
-  async function collectCourseAssetsFromCurrentPage() {
+  async function collectCourseAssetsFromCurrentPage(scopeToken = 0) {
     const currentContext = getCurrentPageContext(
       document,
       window.location.href,
@@ -2306,7 +2447,18 @@
       throw new Error('科目ページを特定できませんでした。');
     }
 
-    const courseDocInfo = await fetchDocument(currentContext.courseUrl);
+    await setDownloadState(
+      createCollectingState(
+        normalizeText(currentContext.courseName, 'course'),
+        '科目ページを読み込み中...',
+      ),
+      scopeToken,
+    );
+
+    const courseDocInfo = await fetchDocument(
+      currentContext.courseUrl,
+      scopeToken,
+    );
     const courseName = normalizeText(
       extractCourseName(
         courseDocInfo.document,
@@ -2329,6 +2481,7 @@
         courseName,
         `講義一覧を取得: ${lectureEntries.length} 件`,
       ),
+      scopeToken,
     );
 
     const seenUrls = new Set();
@@ -2336,10 +2489,15 @@
     const failures = [];
 
     for (const lectureEntry of lectureEntries) {
+      if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+        throw createCollectionCanceledError();
+      }
+
       const lectureResult = await collectLectureAssets(lectureEntry, {
         courseName,
         year,
         lastError: failures[failures.length - 1] || '',
+        scopeToken,
       });
 
       failures.push(...lectureResult.failures);
@@ -2349,6 +2507,10 @@
         seenUrls.add(dedupeKey);
         assets.push(entry);
       });
+    }
+
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      throw createCollectionCanceledError();
     }
 
     if (!assets.length) {
@@ -2364,6 +2526,57 @@
     };
   }
 
+  async function resetDownloadState() {
+    cancelActiveCollection();
+    const response = await runtimeSendMessage({
+      type: MESSAGE_TYPES.resetDownloadState,
+    });
+    if (response?.ok && response.state) {
+      return response.state;
+    }
+    return createIdleDownloadState();
+  }
+
+  async function clearStaleCollectingState(scopeToken = 0) {
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      return;
+    }
+    const state = await getDownloadState();
+    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+      return;
+    }
+    if (state?.status === DOWNLOAD_STATUS.collecting) {
+      await setDownloadState(createIdleDownloadState(), scopeToken);
+    }
+  }
+
+  function formatDownloadStatusLabel(status) {
+    switch (status) {
+      case DOWNLOAD_STATUS.collecting:
+        return '資料を収集中';
+      case DOWNLOAD_STATUS.downloading:
+        return 'ダウンロード中';
+      case DOWNLOAD_STATUS.rendering:
+        return 'スライドをPDF化中';
+      case DOWNLOAD_STATUS.printing:
+        return 'PDFを保存中';
+      case DOWNLOAD_STATUS.done:
+        return '保存完了';
+      case DOWNLOAD_STATUS.partialFailed:
+        return '一部失敗して完了';
+      case DOWNLOAD_STATUS.failed:
+        return '保存に失敗';
+      default:
+        return normalizeText(status, '待機中');
+    }
+  }
+
+  function formatDownloadJobTypeLabel(jobType) {
+    if (jobType === 'google_slides') return 'Google Slides';
+    if (jobType === 'direct_file') return 'ファイル';
+    return normalizeText(jobType);
+  }
+
   function formatDownloadStateText(state, context) {
     const candidateCount = Array.isArray(context?.assetCandidates)
       ? context.assetCandidates.length
@@ -2371,23 +2584,49 @@
 
     if (!state || state.status === DOWNLOAD_STATUS.idle) {
       return candidateCount > 0
-        ? `このページから ${candidateCount} 件の候補資料を保存できます。`
-        : 'このページで保存対象になりそうな資料はまだ見つかっていません。';
+        ? `このページに保存できる資料が ${candidateCount} 件あります。`
+        : 'このページに保存対象の資料は見つかっていません。';
     }
 
-    const lines = [
-      `状態: ${state.status}`,
-      state.courseName ? `科目: ${state.courseName}` : '',
-      state.activeItem ? `処理中: ${state.activeItem}` : '',
-      state.activeJobType ? `種別: ${state.activeJobType}` : '',
-      state.stage ? `段階: ${state.stage}` : '',
-      `残り: ${Array.isArray(state.pending) ? state.pending.length : 0}`,
-      `完了: ${Array.isArray(state.completed) ? state.completed.length : 0}`,
-      `失敗: ${Array.isArray(state.failed) ? state.failed.length : 0}`,
-      state.lastError ? `最新エラー: ${state.lastError}` : '',
-    ].filter(Boolean);
+    const pendingCount = Array.isArray(state.pending)
+      ? state.pending.length
+      : 0;
+    const completedCount = Array.isArray(state.completed)
+      ? state.completed.length
+      : 0;
+    const failedCount = Array.isArray(state.failed) ? state.failed.length : 0;
+    const statusLabel = formatDownloadStatusLabel(state.status);
+    const jobTypeLabel = formatDownloadJobTypeLabel(state.activeJobType);
 
-    return lines.join(' / ');
+    const summaryParts = [statusLabel];
+    if (state.activeItem) {
+      summaryParts.push(
+        jobTypeLabel
+          ? `${state.activeItem}（${jobTypeLabel}）`
+          : state.activeItem,
+      );
+    } else if (state.courseName) {
+      summaryParts.push(state.courseName);
+    }
+
+    const counts = [];
+    if (completedCount > 0 || state.status !== DOWNLOAD_STATUS.collecting) {
+      counts.push(`完了 ${completedCount}`);
+    }
+    if (pendingCount > 0) {
+      counts.push(`残り ${pendingCount}`);
+    }
+    if (failedCount > 0) {
+      counts.push(`失敗 ${failedCount}`);
+    }
+    if (counts.length > 0) {
+      summaryParts.push(counts.join(' / '));
+    }
+    if (state.lastError) {
+      summaryParts.push(`エラー: ${state.lastError}`);
+    }
+
+    return summaryParts.join(' · ');
   }
 
   function getDownloadProgress(state) {
@@ -2436,20 +2675,26 @@
       ? downloadPanelFactory({
           AGENT_LOG_HYPOTHESES: DEBUG_LOGS_ENABLED ? AGENT_LOG_HYPOTHESES : {},
           DOWNLOAD_STATUS,
+          beginCollectionScope,
           buildCurrentPageDownloadPayload,
+          clearStaleCollectingState,
+          createCollectionCanceledError,
           createDebugLogContext,
           collectCourseAssetsFromCurrentPage,
           collectLectureAssetsFromCurrentPage,
+          endCollectionScope,
           formatDownloadStateText,
           getDownloadProgress,
           getCurrentPageContext,
           getDownloadState,
           getSlidesCapturePermissionState,
+          isCollectionScopeActive,
           normalizeText,
           openSlidesCapturePermissionWindow,
           pageNeedsSlidesCapturePermission,
           postAgentLog,
           requestBackgroundDownload,
+          resetDownloadState,
         })
       : {
           handleCourseCollectionRequest() {
@@ -2697,6 +2942,15 @@
           areaName === extensionStorage.areaName &&
           changes[DOWNLOAD_STATE_STORAGE_KEY]
         ) {
+          const nextDownloadState =
+            changes[DOWNLOAD_STATE_STORAGE_KEY].newValue;
+          if (
+            activeCollectionInFlight &&
+            (!nextDownloadState ||
+              nextDownloadState.status === DOWNLOAD_STATUS.idle)
+          ) {
+            cancelActiveCollection();
+          }
           scheduleDownloadPanelRefresh();
         }
       });
