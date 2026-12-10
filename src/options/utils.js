@@ -1,8 +1,12 @@
 import { LOCKED_TAB_MODE, TAB_THEME_PRESETS } from './constants.js';
 
+const MAX_BG_DIMENSION = 1920;
+const MAX_DATA_URL_BYTES = 1.6 * 1024 * 1024;
+
 export function validateBackgroundUrl(value, backgroundUrlError) {
   const normalized = value.trim();
   if (!normalized) return '';
+  if (normalized.startsWith('data:image/')) return '';
 
   try {
     const { protocol } = new URL(normalized);
@@ -14,6 +18,90 @@ export function validateBackgroundUrl(value, backgroundUrlError) {
   }
 
   return backgroundUrlError;
+}
+
+export function formatByteSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function optimizeBackgroundImageFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!(file instanceof Blob)) {
+      reject(new Error('画像ファイルを選択してください。'));
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      try {
+        const naturalWidth = image.naturalWidth || image.width;
+        const naturalHeight = image.naturalHeight || image.height;
+        if (!naturalWidth || !naturalHeight) {
+          reject(new Error('画像のサイズを読み取れませんでした。'));
+          return;
+        }
+
+        const scale = Math.min(
+          1,
+          MAX_BG_DIMENSION / Math.max(naturalWidth, naturalHeight),
+        );
+        const width = Math.max(1, Math.round(naturalWidth * scale));
+        const height = Math.max(1, Math.round(naturalHeight * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('画像変換コンテキストを初期化できませんでした。'));
+          return;
+        }
+        ctx.drawImage(image, 0, 0, width, height);
+
+        const mimeTypes = ['image/webp', 'image/jpeg'];
+        const qualities = [0.84, 0.72, 0.6];
+        let dataUrl = '';
+
+        for (const mime of mimeTypes) {
+          for (const quality of qualities) {
+            const candidate = canvas.toDataURL(mime, quality);
+            if (
+              candidate.startsWith(`data:${mime}`) &&
+              candidate.length <= MAX_DATA_URL_BYTES
+            ) {
+              dataUrl = candidate;
+              break;
+            }
+          }
+          if (dataUrl) break;
+        }
+
+        if (!dataUrl) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.55);
+        }
+
+        resolve({
+          dataUrl,
+          width,
+          height,
+          originalBytes: file.size || 0,
+          optimizedBytes: Math.round((dataUrl.length * 3) / 4),
+        });
+      } catch (error) {
+        reject(error);
+      }
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('画像ファイルを読み込めませんでした。'));
+    };
+    image.src = objectUrl;
+  });
 }
 
 export function normalizeSettingsForOptions(rawSettings) {

@@ -11,9 +11,6 @@ html {
 /* 背景画像（JSで上書きされない場合のデフォルト） */
 body {
   background-color: #eef2f7 !important;
-  background-size: cover;
-  background-attachment: fixed;
-  background-position: center;
   color: #0f172a !important;
   font-family: 'Helvetica Neue', Arial, sans-serif;
 }
@@ -23,13 +20,168 @@ body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 
+/* カスタム背景時は document_start から暗色フォールバックを敷き、
+   画像読み込み中・失敗時でも白文字が読めるようにする */
+html[data-glassmoocs-background='custom'] {
+  background: radial-gradient(
+    circle at top,
+    #1e293b 0%,
+    #0f172a 62%,
+    #020617 100%
+  ) !important;
+  background-color: #0f172a !important;
+}
+
 html[data-glassmoocs-background='custom'] body {
+  background: transparent !important;
+  background-color: transparent !important;
   color: #e0e0e0 !important;
 }
 
 html[data-glassmoocs-background='custom'] .content-wrapper {
   background: transparent !important;
   box-shadow: none !important;
+}
+
+/* 固定背景を独立 GPU レイヤーに分離し、スクロール時の再描画負荷を抑える */
+.glassmoocs-bg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  contain: strict;
+  transform: translateZ(0);
+}
+
+.glassmoocs-bg-layer::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(15, 23, 42, 0.28) 0%,
+    rgba(15, 23, 42, 0.42) 100%
+  );
+  content: '';
+}
+
+.glassmoocs-bg-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transition: opacity 0.24s ease-out;
+  user-select: none;
+}
+
+html[data-glassmoocs-bg-state='ready'] .glassmoocs-bg-image {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glassmoocs-bg-image {
+    transition: none;
+  }
+}
+
+/* Shift+Alt+B クイック背景設定モーダル */
+.glassmoocs-bg-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.glassmoocs-bg-modal {
+  display: grid;
+  gap: 14px;
+  width: min(460px, 100%);
+  padding: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.92);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+}
+
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal h3 {
+  margin: 0;
+  font-size: 18px;
+  color: #f8fafc !important;
+  text-shadow: none !important;
+}
+
+.glassmoocs-bg-modal p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: rgba(226, 232, 240, 0.85);
+}
+
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal input[type='url'] {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.24) !important;
+  border-radius: 10px !important;
+  background-color: rgba(255, 255, 255, 0.08) !important;
+  color: #ffffff !important;
+  font-size: 13px;
+}
+
+:root
+  .glassmoocs-bg-modal-backdrop
+  .glassmoocs-bg-modal
+  input[type='url']:focus {
+  border-color: #38bdf8 !important;
+  background-color: rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+}
+
+:root
+  .glassmoocs-bg-modal-backdrop
+  .glassmoocs-bg-modal
+  input[type='url']::placeholder {
+  color: rgba(203, 213, 225, 0.65) !important;
+}
+
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal input[hidden] {
+  display: none !important;
+}
+
+.glassmoocs-bg-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.glassmoocs-bg-modal-button {
+  padding: 8px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.glassmoocs-bg-modal-button.primary {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(14, 165, 233, 0.32);
+}
+
+.glassmoocs-bg-modal-status {
+  min-height: 18px;
+  font-size: 12px;
+  color: #7dd3fc !important;
 }
 
 /* =========================================

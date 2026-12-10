@@ -57,6 +57,7 @@ flowchart LR
 
 補助ファイル:
 
+- [`public/content/background-boot.js`](../../public/content/background-boot.js): `document_start` で背景テーマと固定背景レイヤーを先行初期化するブートスクリプト
 - [`public/content/download-panel.js`](../../public/content/download-panel.js): ページ内ダウンロードパネルの UI コンポーネント
 
 ### [`public/background.js`](../../public/background.js)

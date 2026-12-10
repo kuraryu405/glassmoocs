@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import { DEBUG_LOGS_ENABLED, shortcutToLabel } from './settings.js';
 import {
   BACKGROUND_SHORTCUT_LABEL,
@@ -18,9 +19,13 @@ import { useOptionsSettings } from './hooks/useOptionsSettings.js';
 import { getActiveThemeKey, getBackgroundPreviewHost } from './utils.js';
 
 export default function App() {
+  const fileInputRef = useRef(null);
+  const [draggingFile, setDraggingFile] = useState(false);
   const {
     settings,
     backgroundUrl,
+    backgroundUploadInfo,
+    backgroundProcessing,
     loading,
     recording,
     tabDetailsOpen,
@@ -39,6 +44,7 @@ export default function App() {
     setTabTheme,
     resetTabColors,
     handleBackgroundUrlChange,
+    handleBackgroundFileSelect,
     clearBackgroundImage,
     resetDefaults,
     handleSave,
@@ -48,11 +54,31 @@ export default function App() {
   const backgroundPreviewHost = getBackgroundPreviewHost(backgroundPreviewUrl);
   const slideTabColor = settings.tabColors.slide;
   const activeThemeKey = getActiveThemeKey(settings.tabColors);
-  const backgroundNote = hasStoredDataImage
-    ? '保存済みの背景画像があります。URLを入力して保存すると上書きします。'
-    : backgroundUrl
-      ? '保存前でも下のライブプレビューで見え方を確認できます。'
-      : '背景画像は未設定です。';
+  const backgroundNote = backgroundUploadInfo
+    ? backgroundUploadInfo
+    : hasStoredDataImage
+      ? 'ローカル最適化済みの背景画像が設定されています（外部通信なしで高速表示）。'
+      : backgroundUrl
+        ? '保存前でも下のライブプレビューで見え方を確認できます。'
+        : '背景画像は未設定です。';
+
+  function handleFileInputChange(event) {
+    const file = event.target.files?.[0];
+    if (file) {
+      handleBackgroundFileSelect(file);
+    }
+    event.target.value = '';
+  }
+
+  function handleDrop(event) {
+    event.preventDefault();
+    setDraggingFile(false);
+    if (backgroundProcessing) return;
+    const file = event.dataTransfer?.files?.[0];
+    if (file) {
+      handleBackgroundFileSelect(file);
+    }
+  }
 
   return (
     <main className="settings-shell">
@@ -360,8 +386,51 @@ export default function App() {
             </div>
 
             <div className="background-editor">
+              <div
+                className={
+                  draggingFile
+                    ? 'background-dropzone dragging'
+                    : 'background-dropzone'
+                }
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  if (!backgroundProcessing) {
+                    setDraggingFile(true);
+                  }
+                }}
+                onDragLeave={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget)) {
+                    return;
+                  }
+                  setDraggingFile(false);
+                }}
+                onDrop={handleDrop}
+              >
+                <div className="background-dropzone-copy">
+                  <strong>ローカル画像から設定（おすすめ・高速表示）</strong>
+                  <small>
+                    端末の画像を自動でリサイズ・軽量化して拡張ストレージに保存するため、ページ表示時の読み込み待ちがありません。
+                  </small>
+                </div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={handleFileInputChange}
+                />
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={backgroundProcessing}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {backgroundProcessing ? '最適化中...' : '画像ファイルを選択'}
+                </button>
+              </div>
+
               <label className="field-label" htmlFor="background-url">
-                画像URL
+                または画像URLで指定
               </label>
               <input
                 id="background-url"
@@ -379,11 +448,8 @@ export default function App() {
 
               <div className="support-block">
                 <p className="hint">
-                  `http://` または `https://` の URL を使えます。`jpg` `png`
-                  `webp` など、ブラウザが表示できる画像形式を想定しています。
-                </p>
-                <p className="hint">
-                  明るすぎる画像や重い画像は、文字の読みやすさや表示速度に影響することがあります。
+                  `http://` または `https://` の URL
+                  も使えます。カスタム背景には薄い暗幕を自動で重ね、読み込み中も暗色ベースで文字の視認性を保ちます。
                 </p>
               </div>
 
@@ -449,7 +515,7 @@ export default function App() {
             type="button"
             className="save-button"
             onClick={handleSave}
-            disabled={loading || !isDirty}
+            disabled={loading || backgroundProcessing || !isDirty}
           >
             {isDirty ? '保存する' : '保存済み'}
           </button>

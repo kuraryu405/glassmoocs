@@ -32,8 +32,13 @@
   "content_scripts": [
     {
       "matches": ["https://moocs.iniad.org/*"],
-      "run_at": "document_end",
+      "run_at": "document_start",
       "css": ["styles.css"],
+      "js": ["content/background-boot.js"]
+    },
+    {
+      "matches": ["https://moocs.iniad.org/*"],
+      "run_at": "document_end",
       "js": ["content/download-panel.js", "content.js"]
     },
     {
