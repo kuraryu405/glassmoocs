@@ -1029,17 +1029,41 @@
 
       textarea.parentElement.appendChild(counter);
 
-      const update = () => {
-        const count = countGraphemes(textarea.value);
+      let frameId = 0;
+      let lastValue = null;
 
-        counter.textContent = `${count} chars`;
-        counter.style.opacity = count > 0 ? '1' : '0';
+      const applyUpdate = () => {
+        frameId = 0;
+        if (textarea.value === lastValue) return;
+        lastValue = textarea.value;
+
+        const count = countGraphemes(textarea.value);
+        const nextText = `${count} chars`;
+        if (counter.textContent !== nextText) {
+          counter.textContent = nextText;
+        }
+        const nextOpacity = count > 0 ? '1' : '0';
+        if (counter.style.opacity !== nextOpacity) {
+          counter.style.opacity = nextOpacity;
+        }
+
+        const prevHeight = textarea.style.height;
         textarea.style.height = 'auto';
-        textarea.style.height = `${textarea.scrollHeight + 5}px`;
+        const nextHeight = `${textarea.scrollHeight + 5}px`;
+        if (nextHeight !== prevHeight) {
+          textarea.style.height = nextHeight;
+        } else {
+          textarea.style.height = prevHeight;
+        }
       };
 
-      textarea.addEventListener('input', update);
-      update();
+      const scheduleUpdate = () => {
+        if (frameId) return;
+        frameId = requestAnimationFrame(applyUpdate);
+      };
+
+      textarea.addEventListener('input', scheduleUpdate);
+      applyUpdate();
     });
   }
 
@@ -1098,6 +1122,7 @@
 
   function resetTabDecoration(link) {
     delete link.dataset.glassmoocsTabKind;
+    delete link.dataset.glassmoocsTabSig;
     link.style.removeProperty('--glassmoocs-tab-color');
     link.style.removeProperty('--glassmoocs-tab-soft');
     link.style.removeProperty('--glassmoocs-tab-text');
@@ -1107,22 +1132,39 @@
   }
 
   function decorateTabs() {
-    document.documentElement.dataset.glassmoocsTabMode =
-      settings.colorTabsEnabled ? settings.tabColorMode : 'off';
+    const nextMode = settings.colorTabsEnabled ? settings.tabColorMode : 'off';
+    if (document.documentElement.dataset.glassmoocsTabMode !== nextMode) {
+      document.documentElement.dataset.glassmoocsTabMode = nextMode;
+    }
 
     getNumberTabLinks().forEach((link) => {
-      resetTabDecoration(link);
-
-      if (!settings.colorTabsEnabled) return;
+      if (!settings.colorTabsEnabled) {
+        if (link.dataset.glassmoocsTabSig || link.dataset.glassmoocsTabKind) {
+          resetTabDecoration(link);
+        }
+        return;
+      }
 
       const title = link.getAttribute('title') || '';
       const combinedText = `${title} ${link.textContent || ''}`;
       const kind = getTabKind(combinedText);
 
-      if (!kind || !TAB_TYPES[kind]) return;
+      if (!kind || !TAB_TYPES[kind]) {
+        if (link.dataset.glassmoocsTabSig || link.dataset.glassmoocsTabKind) {
+          resetTabDecoration(link);
+        }
+        return;
+      }
 
       const color = settings.tabColors?.[kind] || DEFAULT_TAB_COLORS[kind];
+      const nextSig = `${nextMode}:${kind}:${color}`;
+      if (link.dataset.glassmoocsTabSig === nextSig) {
+        return;
+      }
+
+      resetTabDecoration(link);
       link.dataset.glassmoocsTabKind = kind;
+      link.dataset.glassmoocsTabSig = nextSig;
       link.style.setProperty('--glassmoocs-tab-color', color);
       link.style.setProperty(
         '--glassmoocs-tab-soft',
@@ -1132,8 +1174,6 @@
         '--glassmoocs-tab-text',
         toAlphaColor(color, 0.92),
       );
-
-      if (settings.tabColorMode === MODE_FULL) return;
     });
   }
 
@@ -2211,11 +2251,81 @@
     };
   }
 
+  const COLLECT_PAGE_CONCURRENCY = 4;
+  const COLLECT_COURSE_LECTURE_CONCURRENCY = 3;
+  const COLLECT_COURSE_PAGE_CONCURRENCY = 2;
+  const COLLECT_PROGRESS_THROTTLE_MS = 250;
+
+  function createProgressReporter(courseName, scopeToken = 0) {
+    let lastSentAt = 0;
+    let latestError = '';
+    return async (activeItem, lastError = '', force = false) => {
+      if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+        return;
+      }
+      const normalizedError = normalizeText(lastError);
+      if (normalizedError) {
+        latestError = normalizedError;
+      }
+      const now = Date.now();
+      if (
+        !force &&
+        !normalizedError &&
+        now - lastSentAt < COLLECT_PROGRESS_THROTTLE_MS
+      ) {
+        return;
+      }
+      lastSentAt = now;
+      await setDownloadState(
+        createCollectingState(courseName, activeItem, latestError),
+        scopeToken,
+      );
+    };
+  }
+
+  async function runWithConcurrency(items, concurrency, worker) {
+    const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+    const results = new Array(items.length);
+    let nextIndex = 0;
+    let failed = false;
+    let firstError = null;
+
+    async function runWorker() {
+      while (!failed && nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        try {
+          results[index] = await worker(items[index], index);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            firstError = error;
+          }
+          return;
+        }
+      }
+    }
+
+    await Promise.allSettled(Array.from({ length: limit }, () => runWorker()));
+    if (failed) {
+      throw firstError;
+    }
+    return results;
+  }
+
   async function collectLectureAssets(lectureEntry, options = {}) {
     const courseName = normalizeText(options.courseName, 'course');
     const year = normalizeText(options.year);
     const lectureLabel = normalizeText(lectureEntry?.name, 'lecture');
     const scopeToken = options.scopeToken || 0;
+    const pageConcurrency =
+      Number.isInteger(options.pageConcurrency) && options.pageConcurrency > 0
+        ? options.pageConcurrency
+        : COLLECT_PAGE_CONCURRENCY;
+    const reportProgress =
+      typeof options.reportProgress === 'function'
+        ? options.reportProgress
+        : createProgressReporter(courseName, scopeToken);
 
     if (scopeToken && !isCollectionScopeActive(scopeToken)) {
       throw createCollectionCanceledError();
@@ -2232,21 +2342,20 @@
         },
         AGENT_LOG_HYPOTHESES.page,
       );
+      const failure = `${lectureLabel}: lecture URL missing`;
+      await reportProgress(`講義を解析中: ${lectureLabel}`, failure, true);
       return {
         lectureName: lectureLabel,
         lectureGroup: normalizeText(lectureEntry?.groupName),
         assets: [],
-        failures: [`${lectureLabel}: lecture URL missing`],
+        failures: [failure],
       };
     }
 
-    await setDownloadState(
-      createCollectingState(
-        courseName,
-        `講義を解析中: ${lectureLabel}`,
-        normalizeText(options.lastError),
-      ),
-      scopeToken,
+    await reportProgress(
+      `講義を解析中: ${lectureLabel}`,
+      normalizeText(options.lastError),
+      !options.reportProgress,
     );
 
     let lectureDocInfo;
@@ -2266,13 +2375,13 @@
         },
         AGENT_LOG_HYPOTHESES.page,
       );
+      const failure = `${lectureLabel}: ${normalizeText(error?.message, 'fetch failed')}`;
+      await reportProgress(`講義を解析中: ${lectureLabel}`, failure, true);
       return {
         lectureName: lectureLabel,
         lectureGroup: normalizeText(lectureEntry?.groupName),
         assets: [],
-        failures: [
-          `${lectureLabel}: ${normalizeText(error?.message, 'fetch failed')}`,
-        ],
+        failures: [failure],
       };
     }
 
@@ -2292,80 +2401,94 @@
       lectureDocInfo.url,
       lectureEntry,
     );
+
+    const pageResults = await runWithConcurrency(
+      pageEntries,
+      pageConcurrency,
+      async (pageEntry) => {
+        if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+          throw createCollectionCanceledError();
+        }
+
+        const pageLabel = `${lectureName} / ${pageEntry.title || '資料ページ'}`;
+        await reportProgress(pageLabel);
+
+        let pageDocInfo = lectureDocInfo;
+
+        if (!isSameDocumentUrl(pageEntry.url, lectureDocInfo.url)) {
+          try {
+            pageDocInfo = await fetchDocument(pageEntry.url, scopeToken);
+          } catch (error) {
+            if (error?.code === 'canceled') {
+              throw error;
+            }
+            const failure = `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`;
+            await reportProgress(pageLabel, failure, true);
+            return {
+              assets: [],
+              failure,
+            };
+          }
+        }
+
+        const pageTitle = normalizeText(
+          pageEntry.title ||
+            extractPageTitle(
+              pageDocInfo.document,
+              parseMoocsUrl(pageDocInfo.url),
+            ),
+          lectureName,
+        );
+
+        const pageAssets = extractAssetCandidates(
+          pageDocInfo.document,
+          pageDocInfo.url,
+          {
+            courseName,
+            year,
+            lectureGroup,
+            lectureName,
+            pageTitle,
+          },
+        );
+        postAgentLog(
+          'content.js:collectLectureAssets',
+          'page asset candidates extracted',
+          {
+            lectureName,
+            lectureGroup,
+            pageTitle,
+            pageUrl: normalizeText(pageDocInfo.url),
+            assetCount: pageAssets.length,
+            assets: pageAssets.map((candidate) => ({
+              kind: normalizeText(candidate.kind),
+              filename: normalizeText(candidate.filename),
+              source: normalizeText(candidate.source),
+              url: normalizeText(candidate.url),
+            })),
+          },
+          AGENT_LOG_HYPOTHESES.page,
+        );
+
+        return {
+          pageTitle,
+          assets: pageAssets,
+          failure: '',
+        };
+      },
+    );
+
     const seenUrls = new Set();
     const assets = [];
     const failures = [];
 
-    for (const pageEntry of pageEntries) {
-      if (scopeToken && !isCollectionScopeActive(scopeToken)) {
-        throw createCollectionCanceledError();
+    pageResults.forEach((result) => {
+      if (!result) return;
+      if (result.failure) {
+        failures.push(result.failure);
+        return;
       }
-
-      await setDownloadState(
-        createCollectingState(
-          courseName,
-          `${lectureName} / ${pageEntry.title || '資料ページ'}`,
-          failures[failures.length - 1] || '',
-        ),
-        scopeToken,
-      );
-
-      let pageDocInfo = lectureDocInfo;
-
-      if (!isSameDocumentUrl(pageEntry.url, lectureDocInfo.url)) {
-        try {
-          pageDocInfo = await fetchDocument(pageEntry.url, scopeToken);
-        } catch (error) {
-          if (error?.code === 'canceled') {
-            throw error;
-          }
-          failures.push(
-            `${lectureName}: ${normalizeText(error?.message, 'page fetch failed')}`,
-          );
-          continue;
-        }
-      }
-
-      const pageTitle = normalizeText(
-        pageEntry.title ||
-          extractPageTitle(
-            pageDocInfo.document,
-            parseMoocsUrl(pageDocInfo.url),
-          ),
-        lectureName,
-      );
-
-      const pageAssets = extractAssetCandidates(
-        pageDocInfo.document,
-        pageDocInfo.url,
-        {
-          courseName,
-          year,
-          lectureGroup,
-          lectureName,
-          pageTitle,
-        },
-      );
-      postAgentLog(
-        'content.js:collectLectureAssets',
-        'page asset candidates extracted',
-        {
-          lectureName,
-          lectureGroup,
-          pageTitle,
-          pageUrl: normalizeText(pageDocInfo.url),
-          assetCount: pageAssets.length,
-          assets: pageAssets.map((candidate) => ({
-            kind: normalizeText(candidate.kind),
-            filename: normalizeText(candidate.filename),
-            source: normalizeText(candidate.source),
-            url: normalizeText(candidate.url),
-          })),
-        },
-        AGENT_LOG_HYPOTHESES.page,
-      );
-
-      pageAssets.forEach((entry) => {
+      result.assets.forEach((entry) => {
         const dedupeKey = getAssetDedupeKey(entry);
         if (!dedupeKey || seenUrls.has(dedupeKey)) return;
         seenUrls.add(dedupeKey);
@@ -2375,16 +2498,26 @@
           year,
           lectureGroup,
           lectureName,
-          pageTitle,
+          pageTitle: result.pageTitle,
         });
       });
-    }
+    });
 
     return {
       lectureName,
       lectureGroup,
       assets,
       failures,
+    };
+  }
+
+  function createCollectionFailedState(courseName, lastError) {
+    return {
+      ...createIdleDownloadState(),
+      status: DOWNLOAD_STATUS.failed,
+      courseName: normalizeText(courseName),
+      finishedAt: new Date().toISOString(),
+      lastError: normalizeText(lastError, '資料収集に失敗しました。'),
     };
   }
 
@@ -2416,26 +2549,58 @@
       name: normalizeText(currentContext.lectureName, 'lecture'),
       url: currentContext.lectureUrl,
     };
-    const result = await collectLectureAssets(lectureEntry, {
-      courseName,
-      year: normalizeText(currentContext.year),
-      scopeToken,
-    });
 
-    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
-      throw createCollectionCanceledError();
+    try {
+      const result = await collectLectureAssets(lectureEntry, {
+        courseName,
+        year: normalizeText(currentContext.year),
+        scopeToken,
+      });
+
+      if (scopeToken && !isCollectionScopeActive(scopeToken)) {
+        throw createCollectionCanceledError();
+      }
+
+      if (!result.assets.length) {
+        const failureSummary =
+          result.failures[result.failures.length - 1] ||
+          'この回でダウンロード可能な資料が見つかりませんでした。';
+        await setDownloadState(
+          createCollectionFailedState(courseName, failureSummary),
+          scopeToken,
+        );
+        throw new Error(
+          'この回でダウンロード可能な資料が見つかりませんでした。',
+        );
+      }
+
+      return {
+        courseName,
+        lectureName: result.lectureName,
+        assets: result.assets,
+        failures: result.failures,
+      };
+    } catch (error) {
+      if (
+        error?.code !== 'canceled' &&
+        (!scopeToken || isCollectionScopeActive(scopeToken))
+      ) {
+        const currentState = await getDownloadState();
+        if (
+          currentState?.status === DOWNLOAD_STATUS.collecting &&
+          (!scopeToken || isCollectionScopeActive(scopeToken))
+        ) {
+          await setDownloadState(
+            createCollectionFailedState(
+              courseName,
+              normalizeText(error?.message, '資料収集に失敗しました。'),
+            ),
+            scopeToken,
+          );
+        }
+      }
+      throw error;
     }
-
-    if (!result.assets.length) {
-      throw new Error('この回でダウンロード可能な資料が見つかりませんでした。');
-    }
-
-    return {
-      courseName,
-      lectureName: result.lectureName,
-      assets: result.assets,
-      failures: result.failures,
-    };
   }
 
   async function collectCourseAssetsFromCurrentPage(scopeToken = 0) {
@@ -2476,54 +2641,85 @@
       throw new Error('科目配下の講義一覧を取得できませんでした。');
     }
 
-    await setDownloadState(
-      createCollectingState(
-        courseName,
-        `講義一覧を取得: ${lectureEntries.length} 件`,
-      ),
-      scopeToken,
+    const reportProgress = createProgressReporter(courseName, scopeToken);
+    await reportProgress(
+      `講義一覧を取得: ${lectureEntries.length} 件`,
+      '',
+      true,
     );
 
-    const seenUrls = new Set();
-    const assets = [];
-    const failures = [];
+    try {
+      const lectureResults = await runWithConcurrency(
+        lectureEntries,
+        COLLECT_COURSE_LECTURE_CONCURRENCY,
+        (lectureEntry) =>
+          collectLectureAssets(lectureEntry, {
+            courseName,
+            year,
+            pageConcurrency: COLLECT_COURSE_PAGE_CONCURRENCY,
+            reportProgress,
+            scopeToken,
+          }),
+      );
 
-    for (const lectureEntry of lectureEntries) {
       if (scopeToken && !isCollectionScopeActive(scopeToken)) {
         throw createCollectionCanceledError();
       }
 
-      const lectureResult = await collectLectureAssets(lectureEntry, {
+      const seenUrls = new Set();
+      const assets = [];
+      const failures = [];
+
+      lectureResults.forEach((lectureResult) => {
+        if (!lectureResult) return;
+        failures.push(...lectureResult.failures);
+        lectureResult.assets.forEach((entry) => {
+          const dedupeKey = getAssetDedupeKey(entry);
+          if (!dedupeKey || seenUrls.has(dedupeKey)) return;
+          seenUrls.add(dedupeKey);
+          assets.push(entry);
+        });
+      });
+
+      if (!assets.length) {
+        const failureSummary =
+          failures[failures.length - 1] ||
+          '科目配下にダウンロード可能な資料が見つかりませんでした。';
+        await setDownloadState(
+          createCollectionFailedState(courseName, failureSummary),
+          scopeToken,
+        );
+        throw new Error(
+          '科目配下にダウンロード可能な資料が見つかりませんでした。',
+        );
+      }
+
+      return {
         courseName,
-        year,
-        lastError: failures[failures.length - 1] || '',
-        scopeToken,
-      });
-
-      failures.push(...lectureResult.failures);
-      lectureResult.assets.forEach((entry) => {
-        const dedupeKey = getAssetDedupeKey(entry);
-        if (!dedupeKey || seenUrls.has(dedupeKey)) return;
-        seenUrls.add(dedupeKey);
-        assets.push(entry);
-      });
+        assets,
+        failures,
+      };
+    } catch (error) {
+      if (
+        error?.code !== 'canceled' &&
+        (!scopeToken || isCollectionScopeActive(scopeToken))
+      ) {
+        const currentState = await getDownloadState();
+        if (
+          currentState?.status === DOWNLOAD_STATUS.collecting &&
+          (!scopeToken || isCollectionScopeActive(scopeToken))
+        ) {
+          await setDownloadState(
+            createCollectionFailedState(
+              courseName,
+              normalizeText(error?.message, '資料収集に失敗しました。'),
+            ),
+            scopeToken,
+          );
+        }
+      }
+      throw error;
     }
-
-    if (scopeToken && !isCollectionScopeActive(scopeToken)) {
-      throw createCollectionCanceledError();
-    }
-
-    if (!assets.length) {
-      throw new Error(
-        '科目配下にダウンロード可能な資料が見つかりませんでした。',
-      );
-    }
-
-    return {
-      courseName,
-      assets,
-      failures,
-    };
   }
 
   async function resetDownloadState() {
@@ -2726,7 +2922,7 @@
 
   function injectDownloadControls() {
     const pageContext = getCurrentPageContext(document, window.location.href);
-    injectDownloadControlsBase();
+    injectDownloadControlsBase(pageContext);
     if (pageContext) {
       maybeAutoTriggerDebugDownload(pageContext);
     }
@@ -2885,6 +3081,41 @@
     });
   }
 
+  function isExtensionOwnedNode(node) {
+    if (!(node instanceof Element)) return false;
+    return Boolean(
+      node.matches(
+        '.glassmoocs-download-panel, .glassmoocs-char-counter, [data-glassmoocs-bg-layer="true"], [data-glassmoocs-bg-modal="true"]',
+      ) ||
+      node.closest(
+        '.glassmoocs-download-panel, [data-glassmoocs-bg-layer="true"], [data-glassmoocs-bg-modal="true"]',
+      ),
+    );
+  }
+
+  function hasRelevantPageMutation(mutations) {
+    for (const mutation of mutations) {
+      if (isExtensionOwnedNode(mutation.target)) {
+        continue;
+      }
+
+      const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
+      for (const node of changedNodes) {
+        if (node instanceof Element) {
+          if (!isExtensionOwnedNode(node)) {
+            return true;
+          }
+        } else if (
+          node.nodeType === Node.TEXT_NODE &&
+          normalizeText(node.nodeValue)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function init() {
     readSettings((loadedSettings) => {
       settings = loadedSettings;
@@ -2901,7 +3132,10 @@
     window.addEventListener(SUBMIT_SUCCESS_EVENT, handleSubmitSuccess);
     window.addEventListener('load', scheduleEnhancements);
 
-    const observer = new MutationObserver(scheduleEnhancements);
+    const observer = new MutationObserver((mutations) => {
+      if (!hasRelevantPageMutation(mutations)) return;
+      scheduleEnhancements();
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
