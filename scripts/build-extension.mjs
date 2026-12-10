@@ -21,6 +21,7 @@ const SCRIPT_FILES = [
   'background.js',
   'background/pdf.js',
   'content.js',
+  'content/background-boot.js',
   'content/download-panel.js',
   'page-bridge.js',
   'popup.js',

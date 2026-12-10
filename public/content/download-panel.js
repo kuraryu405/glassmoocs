@@ -3,24 +3,55 @@
     const {
       AGENT_LOG_HYPOTHESES,
       DOWNLOAD_STATUS,
+      beginCollectionScope,
       buildCurrentPageDownloadPayload,
+      clearStaleCollectingState,
+      createCollectionCanceledError,
       createDebugLogContext,
       collectCourseAssetsFromCurrentPage,
       collectLectureAssetsFromCurrentPage,
+      endCollectionScope,
       formatDownloadStateText,
       getDownloadProgress,
       getCurrentPageContext,
       getDownloadState,
       getSlidesCapturePermissionState,
+      isCollectionScopeActive,
       normalizeText,
       openSlidesCapturePermissionWindow,
       pageNeedsSlidesCapturePermission,
       postAgentLog,
       requestBackgroundDownload,
+      resetDownloadState,
     } = deps;
 
     let downloadRefreshTimer = 0;
     let debugClickProbeInstalled = false;
+    let refreshSeq = 0;
+    const panelRunState = new WeakMap();
+
+    function getPanelRunEntry(panel) {
+      let entry = panelRunState.get(panel);
+      if (!entry) {
+        entry = { runId: 0, graceTimer: 0 };
+        panelRunState.set(panel, entry);
+      }
+      return entry;
+    }
+
+    function advancePanelRun(panel) {
+      const entry = getPanelRunEntry(panel);
+      if (entry.graceTimer) {
+        window.clearTimeout(entry.graceTimer);
+        entry.graceTimer = 0;
+      }
+      entry.runId += 1;
+      return entry.runId;
+    }
+
+    function getPanelRunId(panel) {
+      return getPanelRunEntry(panel).runId;
+    }
 
     function getElementSummary(node) {
       if (!(node instanceof Element)) {
@@ -237,8 +268,11 @@
       ];
       if (!panels.length) return;
 
+      const seq = ++refreshSeq;
       const pageContext = getCurrentPageContext(document, window.location.href);
       const state = await getDownloadState();
+      if (seq !== refreshSeq) return;
+
       let slidesCapturePermissionGranted = false;
       try {
         slidesCapturePermissionGranted =
@@ -246,6 +280,7 @@
       } catch {
         slidesCapturePermissionGranted = false;
       }
+      if (seq !== refreshSeq) return;
       const busy =
         state.status === DOWNLOAD_STATUS.collecting ||
         state.status === DOWNLOAD_STATUS.downloading ||
@@ -267,7 +302,9 @@
       });
 
       panels.forEach((panel) => {
+        const badgeNode = panel.querySelector('.glassmoocs-download-badge');
         const contextNode = panel.querySelector('.glassmoocs-download-context');
+        const detailsNode = panel.querySelector('.glassmoocs-download-details');
         const progressNode = panel.querySelector(
           '.glassmoocs-download-progress',
         );
@@ -278,6 +315,9 @@
           '.glassmoocs-download-progress-label',
         );
         const statusNode = panel.querySelector('.glassmoocs-download-status');
+        const resetButton = panel.querySelector(
+          '[data-glassmoocs-download-action="reset"]',
+        );
         const collectButton = panel.querySelector(
           '[data-glassmoocs-download-action="course"]',
         );
@@ -297,25 +337,61 @@
           '[data-glassmoocs-download-action="grant-slides-capture"]',
         );
 
-        const contextLines = [];
-        if (pageContext?.courseName)
-          contextLines.push(`科目: ${pageContext.courseName}`);
-        if (pageContext?.lectureGroup)
-          contextLines.push(`区分: ${pageContext.lectureGroup}`);
-        if (pageContext?.lectureName)
-          contextLines.push(`講義: ${pageContext.lectureName}`);
-        if (pageContext?.pageTitle)
-          contextLines.push(`ページ: ${pageContext.pageTitle}`);
+        const assetCount = Array.isArray(pageContext?.assetCandidates)
+          ? pageContext.assetCandidates.length
+          : 0;
+        const isIdle = !state || state.status === DOWNLOAD_STATUS.idle;
+        const stateSig = getBackgroundStateSignature(state);
 
-        if (contextNode) {
+        // 別の操作や popup 側でバックグラウンド状態が変わった場合は、
+        // 古い一時エラーフラグを引きずらない。
+        if (
+          panel.dataset.glassmoocsPanelError === 'true' &&
+          panel.dataset.glassmoocsErrorStateSig !== stateSig
+        ) {
+          delete panel.dataset.glassmoocsPanelError;
+          delete panel.dataset.glassmoocsErrorStateSig;
+        }
+
+        // バックグラウンド側が実行状態に入ったらローカルの起動中フラグを解除する。
+        if (busy && panel.dataset.glassmoocsDownloadBusy === 'true') {
+          panel.dataset.glassmoocsDownloadBusy = 'false';
+        }
+
+        const localBusy = panel.dataset.glassmoocsDownloadBusy === 'true';
+        const effectiveBusy = busy || localBusy;
+        const hasTransientError = panel.dataset.glassmoocsPanelError === 'true';
+
+        if (badgeNode instanceof HTMLElement) {
           setPanelNodeText(
-            contextNode,
-            contextLines.join(' / ') ||
-              '科目・講義情報を取得できませんでした。',
+            badgeNode,
+            assetCount > 0 ? `資料 ${assetCount}件` : 'このページ資料なし',
+          );
+          badgeNode.dataset.hasAssets = assetCount > 0 ? 'true' : 'false';
+        }
+
+        const contextLabel = normalizeText(
+          pageContext?.pageTitle ||
+            pageContext?.lectureName ||
+            pageContext?.courseName,
+          '講義ページ',
+        );
+        if (contextNode) {
+          setPanelNodeText(contextNode, contextLabel);
+          contextNode.setAttribute(
+            'title',
+            [
+              pageContext?.courseName,
+              pageContext?.lectureGroup,
+              pageContext?.lectureName,
+              pageContext?.pageTitle,
+            ]
+              .filter(Boolean)
+              .join(' / '),
           );
         }
 
-        if (statusNode) {
+        if (statusNode && !localBusy && !hasTransientError) {
           setPanelNodeText(
             statusNode,
             formatDownloadStateText(state, pageContext),
@@ -324,7 +400,7 @@
 
         const progress = getDownloadProgress(state);
         if (progressNode instanceof HTMLElement) {
-          progressNode.hidden = !progress;
+          progressNode.hidden = localBusy || !progress;
         }
         if (progressBarNode instanceof HTMLElement) {
           progressBarNode.style.width = progress
@@ -360,28 +436,103 @@
           );
         }
 
-        if (permissionButton instanceof HTMLButtonElement) {
-          permissionButton.disabled = busy || slidesCapturePermissionGranted;
+        if (detailsNode instanceof HTMLElement) {
+          detailsNode.hidden =
+            isIdle && !localBusy && !needsPermission && !hasTransientError;
         }
 
-        if (collectButton instanceof HTMLButtonElement) {
-          collectButton.disabled = busy;
-        }
-
-        if (lectureButton instanceof HTMLButtonElement) {
-          lectureButton.disabled = busy;
-        }
-
-        if (pageButton instanceof HTMLButtonElement) {
-          pageButton.disabled = busy;
-        }
+        syncPanelButtons(panel, {
+          pageContext,
+          effectiveBusy,
+          slidesCapturePermissionGranted,
+          isIdle,
+          localBusy,
+          hasTransientError,
+          collectButton,
+          lectureButton,
+          pageButton,
+          permissionButton,
+          resetButton,
+        });
 
         debugPanelLog('download panel refreshed', {
           snapshot: getPanelDebugSnapshot(panel),
           stateStatus: normalizeText(state.status),
-          busy,
+          busy: effectiveBusy,
         });
       });
+    }
+
+    function getBackgroundStateSignature(state) {
+      if (!state || typeof state !== 'object') return 'idle|||';
+      return [
+        normalizeText(state.status, DOWNLOAD_STATUS.idle),
+        normalizeText(state.startedAt),
+        normalizeText(state.finishedAt),
+        normalizeText(state.lastError),
+      ].join('|');
+    }
+
+    function syncPanelButtons(panel, options) {
+      const {
+        pageContext,
+        effectiveBusy,
+        slidesCapturePermissionGranted = false,
+        isIdle = true,
+        localBusy = false,
+        hasTransientError = false,
+        collectButton = panel.querySelector(
+          '[data-glassmoocs-download-action="course"]',
+        ),
+        lectureButton = panel.querySelector(
+          '[data-glassmoocs-download-action="lecture"]',
+        ),
+        pageButton = panel.querySelector(
+          '[data-glassmoocs-download-action="page"]',
+        ),
+        permissionButton = panel.querySelector(
+          '[data-glassmoocs-download-action="grant-slides-capture"]',
+        ),
+        resetButton = panel.querySelector(
+          '[data-glassmoocs-download-action="reset"]',
+        ),
+      } = options;
+
+      const assetCount = Array.isArray(pageContext?.assetCandidates)
+        ? pageContext.assetCandidates.length
+        : 0;
+      const hasLecture = Boolean(pageContext?.lectureUrl);
+      const hasCourse = Boolean(pageContext?.courseUrl);
+
+      if (resetButton instanceof HTMLButtonElement) {
+        resetButton.hidden = isIdle && !localBusy && !hasTransientError;
+        setPanelNodeText(resetButton, effectiveBusy ? '中断' : 'クリア');
+      }
+
+      if (permissionButton instanceof HTMLButtonElement) {
+        permissionButton.disabled =
+          effectiveBusy || slidesCapturePermissionGranted;
+      }
+
+      if (collectButton instanceof HTMLButtonElement) {
+        collectButton.disabled = effectiveBusy || !hasCourse;
+      }
+
+      if (lectureButton instanceof HTMLButtonElement) {
+        lectureButton.disabled = effectiveBusy || !hasLecture;
+        lectureButton.title = hasLecture
+          ? 'この回の全ページの資料をまとめて保存します'
+          : '講義ページを開いているときに利用できます';
+      }
+
+      if (pageButton instanceof HTMLButtonElement) {
+        pageButton.disabled = effectiveBusy || assetCount === 0;
+        pageButton.classList.toggle('primary', assetCount > 0);
+        pageButton.title =
+          assetCount > 0
+            ? `このページの資料 ${assetCount} 件を保存します`
+            : 'このページに保存対象の資料はありません';
+      }
     }
 
     function scheduleDownloadPanelRefresh() {
@@ -398,96 +549,137 @@
       }, 60);
     }
 
+    async function runWithCollectionGuard(task) {
+      const hasGuard =
+        typeof beginCollectionScope === 'function' &&
+        typeof isCollectionScopeActive === 'function' &&
+        typeof endCollectionScope === 'function';
+      const token = hasGuard ? beginCollectionScope() : 0;
+
+      try {
+        const result = await task(token, () => {
+          if (hasGuard && !isCollectionScopeActive(token)) {
+            throw typeof createCollectionCanceledError === 'function'
+              ? createCollectionCanceledError()
+              : Object.assign(new Error('資料収集を中断しました。'), {
+                  code: 'canceled',
+                });
+          }
+        });
+        return result;
+      } catch (error) {
+        if (
+          error?.code !== 'canceled' &&
+          typeof clearStaleCollectingState === 'function' &&
+          (!hasGuard || isCollectionScopeActive(token))
+        ) {
+          await clearStaleCollectingState(token).catch(() => {});
+        }
+        throw error;
+      } finally {
+        if (hasGuard) {
+          endCollectionScope(token);
+        }
+      }
+    }
+
     async function handleCourseCollectionRequest() {
-      const debugLogContext = createDebugLogContext('course-collection');
-      debugPanelLog('course collection action start', { debugLogContext });
-      const result = await collectCourseAssetsFromCurrentPage();
-      debugPanelLog('course collection assets collected', {
-        debugLogContext,
-        courseName: normalizeText(result.courseName),
-        assetCount: Array.isArray(result.assets) ? result.assets.length : -1,
+      return runWithCollectionGuard(async (token, assertActive) => {
+        const debugLogContext = createDebugLogContext('course-collection');
+        debugPanelLog('course collection action start', { debugLogContext });
+        const result = await collectCourseAssetsFromCurrentPage(token);
+        assertActive();
+        debugPanelLog('course collection assets collected', {
+          debugLogContext,
+          courseName: normalizeText(result.courseName),
+          assetCount: Array.isArray(result.assets) ? result.assets.length : -1,
+        });
+        await requestBackgroundDownload(
+          {
+            courseName: result.courseName,
+            assets: result.assets,
+          },
+          debugLogContext,
+        );
+        return result;
       });
-      await requestBackgroundDownload(
-        {
-          courseName: result.courseName,
-          assets: result.assets,
-        },
-        debugLogContext,
-      );
-      return result;
     }
 
     async function handleCurrentPageDownloadRequest() {
-      const pageContext = getCurrentPageContext(document, window.location.href);
-      const debugLogContext = createDebugLogContext('current-page-download');
-      postAgentLog(
-        'content.js:handleCurrentPageDownloadRequest',
-        'starting current-page download request',
-        {
-          debugLogContext,
-          href: window.location.href,
-          assetCount: pageContext?.assetCandidates?.length || 0,
-          pageTitle: pageContext?.pageTitle || '',
-        },
-        AGENT_LOG_HYPOTHESES.queue,
-      );
-
-      const payload = await buildCurrentPageDownloadPayload();
-      if (!payload.assets.length) {
+      return runWithCollectionGuard(async (token, assertActive) => {
+        const pageContext = getCurrentPageContext(
+          document,
+          window.location.href,
+        );
+        const debugLogContext = createDebugLogContext('current-page-download');
         postAgentLog(
           'content.js:handleCurrentPageDownloadRequest',
-          'current-page download found no assets',
+          'starting current-page download request',
           {
             debugLogContext,
             href: window.location.href,
+            assetCount: pageContext?.assetCandidates?.length || 0,
             pageTitle: pageContext?.pageTitle || '',
           },
-          AGENT_LOG_HYPOTHESES.page,
+          AGENT_LOG_HYPOTHESES.queue,
         );
-        throw new Error(
-          'このページでダウンロード可能な資料が見つかりませんでした。',
-        );
-      }
 
-      await requestBackgroundDownload(payload, debugLogContext);
-      postAgentLog(
-        'content.js:handleCurrentPageDownloadRequest',
-        'current-page download request queued',
-        {
-          debugLogContext,
-          href: window.location.href,
-          assetCount: payload.assets.length,
-          kinds: payload.assets.map((asset) => asset.kind),
-        },
-        AGENT_LOG_HYPOTHESES.queue,
-      );
-      return payload;
+        const payload = await buildCurrentPageDownloadPayload(token);
+        assertActive();
+        if (!payload.assets.length) {
+          postAgentLog(
+            'content.js:handleCurrentPageDownloadRequest',
+            'current-page download found no assets',
+            {
+              debugLogContext,
+              href: window.location.href,
+              pageTitle: pageContext?.pageTitle || '',
+            },
+            AGENT_LOG_HYPOTHESES.page,
+          );
+          throw new Error(
+            'このページでダウンロード可能な資料が見つかりませんでした。',
+          );
+        }
+
+        await requestBackgroundDownload(payload, debugLogContext);
+        postAgentLog(
+          'content.js:handleCurrentPageDownloadRequest',
+          'current-page download request queued',
+          {
+            debugLogContext,
+            href: window.location.href,
+            assetCount: payload.assets.length,
+            kinds: payload.assets.map((asset) => asset.kind),
+          },
+          AGENT_LOG_HYPOTHESES.queue,
+        );
+        return payload;
+      });
     }
 
     async function handleLectureDownloadRequest() {
-      const debugLogContext = createDebugLogContext('lecture-download');
-      debugPanelLog('lecture download action start', { debugLogContext });
-      const payload = await collectLectureAssetsFromCurrentPage();
-      debugPanelLog('lecture download assets collected', {
-        debugLogContext,
-        courseName: normalizeText(payload.courseName),
-        assetCount: Array.isArray(payload.assets) ? payload.assets.length : -1,
+      return runWithCollectionGuard(async (token, assertActive) => {
+        const debugLogContext = createDebugLogContext('lecture-download');
+        debugPanelLog('lecture download action start', { debugLogContext });
+        const payload = await collectLectureAssetsFromCurrentPage(token);
+        assertActive();
+        debugPanelLog('lecture download assets collected', {
+          debugLogContext,
+          courseName: normalizeText(payload.courseName),
+          assetCount: Array.isArray(payload.assets)
+            ? payload.assets.length
+            : -1,
+        });
+        await requestBackgroundDownload(
+          {
+            courseName: payload.courseName,
+            assets: payload.assets,
+          },
+          debugLogContext,
+        );
+        return payload;
       });
-      await requestBackgroundDownload(
-        {
-          courseName: payload.courseName,
-          assets: payload.assets,
-        },
-        debugLogContext,
-      );
-      return payload;
-    }
-
-    function setPanelBusy(panel, busy) {
-      panel.dataset.glassmoocsDownloadBusy = busy ? 'true' : 'false';
-      panel
-        .querySelectorAll('button')
-        .forEach((button) => (button.disabled = busy));
     }
 
     function toPanelActionErrorMessage(error) {
@@ -502,25 +694,58 @@
     }
 
     async function runPanelAction(panel, action) {
+      if (panel.dataset.glassmoocsDownloadBusy === 'true') {
+        return;
+      }
+
+      const runId = advancePanelRun(panel);
       const statusNode = panel.querySelector('.glassmoocs-download-status');
+      const detailsNode = panel.querySelector('.glassmoocs-download-details');
+      const progressNode = panel.querySelector('.glassmoocs-download-progress');
+      const pageContext = getCurrentPageContext(document, window.location.href);
+
       debugPanelLog('panel action run requested', {
         snapshot: getPanelDebugSnapshot(panel),
       });
-      setPanelBusy(panel, true);
+      delete panel.dataset.glassmoocsPanelError;
+      delete panel.dataset.glassmoocsErrorStateSig;
+      panel.dataset.glassmoocsDownloadBusy = 'true';
+      syncPanelButtons(panel, {
+        pageContext,
+        effectiveBusy: true,
+        isIdle: true,
+        localBusy: true,
+        hasTransientError: false,
+      });
+      if (progressNode instanceof HTMLElement) {
+        progressNode.hidden = true;
+      }
+      if (detailsNode instanceof HTMLElement) {
+        detailsNode.hidden = false;
+      }
       if (statusNode) {
         statusNode.textContent = '資料保存を開始しています...';
       }
 
+      let succeeded = false;
       try {
         await action();
+        if (runId !== getPanelRunId(panel)) return;
+        succeeded = true;
         debugPanelLog('panel action completed', {
           snapshot: getPanelDebugSnapshot(panel),
         });
-        // 成功時は background が state を書くので即時 refresh する。
-        // 失敗時はここで refresh するとエラーメッセージが idle 表示で
-        // 上書きされて「無反応」に見えるため、あえて refresh しない。
-        scheduleDownloadPanelRefresh();
       } catch (error) {
+        if (runId !== getPanelRunId(panel)) return;
+        if (error?.code === 'canceled') {
+          debugPanelLog('panel action canceled', {
+            snapshot: getPanelDebugSnapshot(panel),
+          });
+          panel.dataset.glassmoocsDownloadBusy = 'false';
+          await refreshDownloadPanels();
+          return;
+        }
+
         debugPanelLog('panel action failed', {
           error: {
             name: normalizeText(error?.name),
@@ -533,12 +758,47 @@
           },
           snapshot: getPanelDebugSnapshot(panel),
         });
+        const currentState = await getDownloadState();
+        if (runId !== getPanelRunId(panel)) return;
+        panel.dataset.glassmoocsPanelError = 'true';
+        panel.dataset.glassmoocsErrorStateSig =
+          getBackgroundStateSignature(currentState);
+        panel.dataset.glassmoocsDownloadBusy = 'false';
+        if (detailsNode instanceof HTMLElement) {
+          detailsNode.hidden = false;
+        }
         if (statusNode) {
           statusNode.textContent = toPanelActionErrorMessage(error);
         }
-      } finally {
-        setPanelBusy(panel, false);
+        await refreshDownloadPanels();
+        return;
       }
+
+      if (succeeded && runId === getPanelRunId(panel)) {
+        // background の queueDownloads() が非同期で state を書くまで
+        // 一瞬 idle に戻ってボタンが再有効化されないよう猶予を置く。
+        const runEntry = getPanelRunEntry(panel);
+        runEntry.graceTimer = window.setTimeout(() => {
+          runEntry.graceTimer = 0;
+          if (runId !== getPanelRunId(panel)) return;
+          if (panel.dataset.glassmoocsDownloadBusy === 'true') {
+            panel.dataset.glassmoocsDownloadBusy = 'false';
+          }
+          refreshDownloadPanels();
+        }, 180);
+        scheduleDownloadPanelRefresh();
+      }
+    }
+
+    function createActionButton(label, action, className = '') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className
+        ? `glassmoocs-download-button ${className}`
+        : 'glassmoocs-download-button';
+      button.dataset.glassmoocsDownloadAction = action;
+      button.textContent = label;
+      return button;
     }
 
     function createDownloadPanel() {
@@ -546,40 +806,93 @@
       const panel = document.createElement('section');
       panel.className = 'glassmoocs-download-panel';
       panel.dataset.glassmoocsDownloadPanel = 'true';
-      panel.innerHTML = `
-      <div class="glassmoocs-download-copy">
-        <p class="glassmoocs-download-eyebrow">GlassMOOCs Download</p>
-        <h2>授業資料を整理して保存</h2>
-        <p class="glassmoocs-download-context"></p>
-      </div>
-      <div class="glassmoocs-download-actions">
-        <button type="button" class="glassmoocs-download-button primary" data-glassmoocs-download-action="course">この科目を収集</button>
-        <button type="button" class="glassmoocs-download-button" data-glassmoocs-download-action="lecture">この回の資料を全部保存</button>
-        <button type="button" class="glassmoocs-download-button" data-glassmoocs-download-action="page">このページの資料を保存</button>
-      </div>
-      <div class="glassmoocs-download-permission" hidden>
-        <p class="glassmoocs-download-permission-title">Slides キャプチャ</p>
-        <p class="glassmoocs-download-permission-body">通常は不要ですが、高速エクスポートが失敗した場合は表示タブキャプチャのフォールバックを使います。</p>
-        <div class="glassmoocs-download-permission-actions">
-          <button type="button" class="glassmoocs-download-button" data-glassmoocs-download-action="grant-slides-capture">権限を許可する</button>
-        </div>
-        <p class="glassmoocs-download-permission-status"></p>
-      </div>
-      <div class="glassmoocs-download-progress" hidden>
-        <div class="glassmoocs-download-progress-track">
-          <div class="glassmoocs-download-progress-bar"></div>
-        </div>
-        <p class="glassmoocs-download-progress-label"></p>
-      </div>
-      <p class="glassmoocs-download-status"></p>
-    `;
 
-      const permissionButton = panel.querySelector(
-        '[data-glassmoocs-download-action="grant-slides-capture"]',
+      const bar = document.createElement('div');
+      bar.className = 'glassmoocs-download-bar';
+
+      const meta = document.createElement('div');
+      meta.className = 'glassmoocs-download-meta';
+
+      const badge = document.createElement('span');
+      badge.className = 'glassmoocs-download-badge';
+      badge.textContent = '資料を確認中';
+
+      const contextNode = document.createElement('span');
+      contextNode.className = 'glassmoocs-download-context';
+
+      meta.append(badge, contextNode);
+
+      const actions = document.createElement('div');
+      actions.className = 'glassmoocs-download-actions';
+      actions.append(
+        createActionButton('このページを保存', 'page', 'primary'),
+        createActionButton('この回を保存', 'lecture'),
+        createActionButton('この科目を収集', 'course'),
       );
-      const permissionStatusNode = panel.querySelector(
-        '.glassmoocs-download-permission-status',
+
+      bar.append(meta, actions);
+
+      const details = document.createElement('div');
+      details.className = 'glassmoocs-download-details';
+      details.hidden = true;
+
+      const permissionSection = document.createElement('div');
+      permissionSection.className = 'glassmoocs-download-permission';
+      permissionSection.hidden = true;
+
+      const permissionTitle = document.createElement('p');
+      permissionTitle.className = 'glassmoocs-download-permission-title';
+      permissionTitle.textContent = 'Slides キャプチャ';
+
+      const permissionBody = document.createElement('p');
+      permissionBody.className = 'glassmoocs-download-permission-body';
+      permissionBody.textContent =
+        '通常は不要ですが、高速エクスポートが失敗した場合は表示タブキャプチャのフォールバックを使います。';
+
+      const permissionActions = document.createElement('div');
+      permissionActions.className = 'glassmoocs-download-permission-actions';
+      const permissionButton = createActionButton(
+        '権限を許可する',
+        'grant-slides-capture',
       );
+      permissionActions.append(permissionButton);
+
+      const permissionStatusNode = document.createElement('p');
+      permissionStatusNode.className = 'glassmoocs-download-permission-status';
+
+      permissionSection.append(
+        permissionTitle,
+        permissionBody,
+        permissionActions,
+        permissionStatusNode,
+      );
+
+      const progress = document.createElement('div');
+      progress.className = 'glassmoocs-download-progress';
+      progress.hidden = true;
+
+      const progressTrack = document.createElement('div');
+      progressTrack.className = 'glassmoocs-download-progress-track';
+      const progressBar = document.createElement('div');
+      progressBar.className = 'glassmoocs-download-progress-bar';
+      progressTrack.append(progressBar);
+
+      const progressLabel = document.createElement('p');
+      progressLabel.className = 'glassmoocs-download-progress-label';
+      progress.append(progressTrack, progressLabel);
+
+      const statusRow = document.createElement('div');
+      statusRow.className = 'glassmoocs-download-status-row';
+
+      const statusNode = document.createElement('p');
+      statusNode.className = 'glassmoocs-download-status';
+
+      const resetButton = createActionButton('クリア', 'reset', 'subtle');
+      resetButton.hidden = true;
+
+      statusRow.append(statusNode, resetButton);
+      details.append(permissionSection, progress, statusRow);
+      panel.append(bar, details);
 
       panel.addEventListener(
         'click',
@@ -619,6 +932,25 @@
           }
 
           const action = button.dataset.glassmoocsDownloadAction;
+          if (action === 'reset') {
+            event.preventDefault();
+            event.stopPropagation();
+            advancePanelRun(panel);
+            panel.dataset.glassmoocsDownloadBusy = 'false';
+            delete panel.dataset.glassmoocsPanelError;
+            delete panel.dataset.glassmoocsErrorStateSig;
+            if (typeof resetDownloadState === 'function') {
+              resetDownloadState()
+                .catch(() => {})
+                .finally(() => {
+                  refreshDownloadPanels();
+                });
+            } else {
+              refreshDownloadPanels();
+            }
+            return;
+          }
+
           if (
             action !== 'course' &&
             action !== 'lecture' &&
@@ -627,6 +959,14 @@
             debugPanelLog('panel click ignored: unsupported action', {
               action: normalizeText(action),
               button: getElementSummary(button),
+            });
+            return;
+          }
+
+          if (panel.dataset.glassmoocsDownloadBusy === 'true') {
+            debugPanelLog('panel click ignored: panel busy', {
+              action: normalizeText(action),
+              snapshot: getPanelDebugSnapshot(panel),
             });
             return;
           }
@@ -650,13 +990,12 @@
         true,
       );
 
-      permissionButton?.addEventListener('click', async (event) => {
+      permissionButton.addEventListener('click', async (event) => {
         debugPanelLog('permission button click listener entered', {
           snapshot: getPanelDebugSnapshot(panel),
         });
         event.preventDefault();
         event.stopPropagation();
-        if (!(permissionStatusNode instanceof HTMLElement)) return;
         permissionButton.disabled = true;
         permissionStatusNode.textContent =
           '拡張機能の popup を開いて、Slides キャプチャ権限を許可してください。';

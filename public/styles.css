@@ -11,9 +11,6 @@ html {
 /* 背景画像（JSで上書きされない場合のデフォルト） */
 body {
   background-color: #eef2f7 !important;
-  background-size: cover;
-  background-attachment: fixed;
-  background-position: center;
   color: #0f172a !important;
   font-family: 'Helvetica Neue', Arial, sans-serif;
 }
@@ -23,13 +20,168 @@ body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 
+/* カスタム背景時は document_start から暗色フォールバックを敷き、
+   画像読み込み中・失敗時でも白文字が読めるようにする */
+html[data-glassmoocs-background='custom'] {
+  background: radial-gradient(
+    circle at top,
+    #1e293b 0%,
+    #0f172a 62%,
+    #020617 100%
+  ) !important;
+  background-color: #0f172a !important;
+}
+
 html[data-glassmoocs-background='custom'] body {
+  background: transparent !important;
+  background-color: transparent !important;
   color: #e0e0e0 !important;
 }
 
 html[data-glassmoocs-background='custom'] .content-wrapper {
   background: transparent !important;
   box-shadow: none !important;
+}
+
+/* 固定背景を独立 GPU レイヤーに分離し、スクロール時の再描画負荷を抑える */
+.glassmoocs-bg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  contain: strict;
+  transform: translateZ(0);
+}
+
+.glassmoocs-bg-layer::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(15, 23, 42, 0.28) 0%,
+    rgba(15, 23, 42, 0.42) 100%
+  );
+  content: '';
+}
+
+.glassmoocs-bg-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transition: opacity 0.24s ease-out;
+  user-select: none;
+}
+
+html[data-glassmoocs-bg-state='ready'] .glassmoocs-bg-image {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glassmoocs-bg-image {
+    transition: none;
+  }
+}
+
+/* Shift+Alt+B クイック背景設定モーダル */
+.glassmoocs-bg-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.glassmoocs-bg-modal {
+  display: grid;
+  gap: 14px;
+  width: min(460px, 100%);
+  padding: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.92);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+}
+
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal h3 {
+  margin: 0;
+  font-size: 18px;
+  color: #f8fafc !important;
+  text-shadow: none !important;
+}
+
+.glassmoocs-bg-modal p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: rgba(226, 232, 240, 0.85);
+}
+
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal input[type='url'] {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.24) !important;
+  border-radius: 10px !important;
+  background-color: rgba(255, 255, 255, 0.08) !important;
+  color: #ffffff !important;
+  font-size: 13px;
+}
+
+:root
+  .glassmoocs-bg-modal-backdrop
+  .glassmoocs-bg-modal
+  input[type='url']:focus {
+  border-color: #38bdf8 !important;
+  background-color: rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+}
+
+:root
+  .glassmoocs-bg-modal-backdrop
+  .glassmoocs-bg-modal
+  input[type='url']::placeholder {
+  color: rgba(203, 213, 225, 0.65) !important;
+}
+
+:root .glassmoocs-bg-modal-backdrop .glassmoocs-bg-modal input[hidden] {
+  display: none !important;
+}
+
+.glassmoocs-bg-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.glassmoocs-bg-modal-button {
+  padding: 8px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.glassmoocs-bg-modal-button.primary {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(14, 165, 233, 0.32);
+}
+
+.glassmoocs-bg-modal-status {
+  min-height: 18px;
+  font-size: 12px;
+  color: #7dd3fc !important;
 }
 
 /* =========================================
@@ -46,13 +198,12 @@ html[data-glassmoocs-background='custom'] .content-wrapper {
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.12) !important;
   color: #0f172a !important;
   transition:
-    transform 0.2s ease,
-    box-shadow 0.2s ease;
+    box-shadow 0.2s ease,
+    border-color 0.2s ease;
 }
 
 .well:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.16) !important;
+  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.14) !important;
   border-color: rgba(148, 163, 184, 0.32) !important;
 }
 
@@ -68,9 +219,8 @@ html[data-glassmoocs-background='custom'] .box {
 }
 
 html[data-glassmoocs-background='custom'] .well:hover {
-  transform: translateY(-4px);
-  box-shadow: 0 12px 40px 0 rgba(0, 0, 0, 0.5) !important;
-  border-color: rgba(255, 255, 255, 0.3) !important;
+  box-shadow: 0 10px 36px 0 rgba(0, 0, 0, 0.45) !important;
+  border-color: rgba(255, 255, 255, 0.26) !important;
 }
 
 .pad-block,
@@ -488,64 +638,111 @@ html[data-glassmoocs-tab-mode='icon']
 
 .glassmoocs-download-panel {
   display: grid;
-  gap: 12px;
-  margin: 0 15px 16px;
-  padding: 16px 18px;
+  gap: 10px;
+  margin: 0 15px 12px;
+  padding: 10px 14px;
   border: 1px solid rgba(148, 163, 184, 0.24);
-  border-radius: 16px;
-  background:
-    radial-gradient(
-      circle at top right,
-      rgba(56, 189, 248, 0.18),
-      transparent 38%
-    ),
-    rgba(255, 255, 255, 0.78);
-  box-shadow: 0 18px 32px rgba(15, 23, 42, 0.1);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.8);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
   color: #0f172a !important;
 }
 
 html[data-glassmoocs-background='custom'] .glassmoocs-download-panel {
   border-color: rgba(255, 255, 255, 0.16);
-  background:
-    radial-gradient(
-      circle at top right,
-      rgba(56, 189, 248, 0.18),
-      transparent 38%
-    ),
-    rgba(15, 23, 42, 0.58);
+  background: rgba(15, 23, 42, 0.62);
   color: #f8fafc !important;
 }
 
-.glassmoocs-download-copy h2,
-.glassmoocs-download-copy p {
-  margin: 0;
+.glassmoocs-download-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 
-.glassmoocs-download-eyebrow {
-  margin-bottom: 4px !important;
-  font-size: 11px;
+.glassmoocs-download-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.glassmoocs-download-badge {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  color: #334155 !important;
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
+  line-height: 1.4;
+}
+
+.glassmoocs-download-badge[data-has-assets='true'] {
+  background: rgba(14, 165, 233, 0.16);
   color: #0369a1 !important;
 }
 
-html[data-glassmoocs-background='custom'] .glassmoocs-download-eyebrow {
-  color: #7dd3fc !important;
+html[data-glassmoocs-background='custom'] .glassmoocs-download-badge {
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(248, 250, 252, 0.84) !important;
 }
 
-.glassmoocs-download-copy h2 {
-  font-size: 22px;
-  line-height: 1.2;
-  color: inherit !important;
+html[data-glassmoocs-background='custom']
+  .glassmoocs-download-badge[data-has-assets='true'] {
+  background: rgba(56, 189, 248, 0.24);
+  color: #bae6fd !important;
 }
 
-.glassmoocs-download-context,
+.glassmoocs-download-context {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(15, 23, 42, 0.82) !important;
+}
+
+html[data-glassmoocs-background='custom'] .glassmoocs-download-context {
+  color: rgba(248, 250, 252, 0.9) !important;
+}
+
+.glassmoocs-download-details {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+html[data-glassmoocs-background='custom'] .glassmoocs-download-details {
+  border-top-color: rgba(255, 255, 255, 0.14);
+}
+
+.glassmoocs-download-details[hidden] {
+  display: none !important;
+}
+
+.glassmoocs-download-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .glassmoocs-download-status {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
   color: rgba(15, 23, 42, 0.8) !important;
 }
 
-html[data-glassmoocs-background='custom'] .glassmoocs-download-context,
 html[data-glassmoocs-background='custom'] .glassmoocs-download-status {
   color: rgba(248, 250, 252, 0.88) !important;
 }
@@ -556,12 +753,12 @@ html[data-glassmoocs-background='custom'] .glassmoocs-download-status {
 
 .glassmoocs-download-progress {
   display: grid;
-  gap: 6px;
+  gap: 4px;
 }
 
 .glassmoocs-download-progress-track {
   overflow: hidden;
-  height: 8px;
+  height: 6px;
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.24);
 }
@@ -576,7 +773,7 @@ html[data-glassmoocs-background='custom'] .glassmoocs-download-status {
 
 .glassmoocs-download-progress-label {
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   color: rgba(15, 23, 42, 0.74) !important;
 }
 
@@ -591,14 +788,14 @@ html[data-glassmoocs-background='custom'] .glassmoocs-download-progress-label {
 .glassmoocs-download-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 6px;
 }
 
 .glassmoocs-download-permission {
   display: grid;
-  gap: 8px;
-  padding: 14px 16px;
-  border-radius: 14px;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
   border: 1px solid rgba(14, 116, 144, 0.16);
   background: rgba(226, 232, 240, 0.48);
 }
@@ -623,31 +820,46 @@ html[data-glassmoocs-background='custom'] .glassmoocs-download-progress-label {
 
 .glassmoocs-download-permission-body,
 .glassmoocs-download-permission-status {
+  font-size: 12.5px;
   color: rgba(15, 23, 42, 0.8) !important;
 }
 
 .glassmoocs-download-permission-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .glassmoocs-download-button {
   border: 1px solid rgba(15, 23, 42, 0.14);
   border-radius: 999px;
-  background: rgba(226, 232, 240, 0.92);
+  background: rgba(226, 232, 240, 0.9);
   color: #0f172a;
+  font-size: 12.5px;
   font-weight: 600;
-  padding: 10px 14px;
+  line-height: 1.2;
+  padding: 7px 12px;
+  cursor: pointer;
   transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease,
-    opacity 0.18s ease;
+    background 0.16s ease,
+    box-shadow 0.16s ease,
+    opacity 0.16s ease;
 }
 
 .glassmoocs-download-button.primary {
+  border-color: transparent;
   background: #0f172a;
   color: #f8fafc;
+}
+
+.glassmoocs-download-button.subtle {
+  padding: 5px 10px;
+  font-size: 12px;
+  background: transparent;
+}
+
+.glassmoocs-download-button[hidden] {
+  display: none !important;
 }
 
 html[data-glassmoocs-background='custom'] .glassmoocs-download-button {
@@ -669,41 +881,45 @@ html[data-glassmoocs-background='custom']
 }
 
 html[data-glassmoocs-background='custom'] .glassmoocs-download-button.primary {
-  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(14, 165, 233, 0.34);
+}
+
+html[data-glassmoocs-background='custom'] .glassmoocs-download-button.subtle {
+  background: transparent;
 }
 
 .glassmoocs-download-button:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: 0 10px 18px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 6px 14px rgba(15, 23, 42, 0.12);
 }
 
 .glassmoocs-download-button:disabled {
-  opacity: 0.5;
-  cursor: default;
-  transform: none;
+  opacity: 0.42;
+  cursor: not-allowed;
   box-shadow: none;
-}
-
-.glassmoocs-download-status {
-  font-size: 13px;
 }
 
 @media (max-width: 767px) {
   .glassmoocs-download-panel {
-    margin: 0 10px 14px;
-    padding: 14px;
+    margin: 0 10px 12px;
+    padding: 10px 12px;
   }
 
   .glassmoocs-download-actions {
-    flex-direction: column;
+    width: 100%;
+  }
+
+  .glassmoocs-download-actions .glassmoocs-download-button {
+    flex: 1 1 auto;
+    text-align: center;
   }
 
   .glassmoocs-download-permission-actions {
     flex-direction: column;
   }
 
-  .glassmoocs-download-button {
+  .glassmoocs-download-permission-actions .glassmoocs-download-button {
     width: 100%;
-    text-align: left;
+    text-align: center;
   }
 }

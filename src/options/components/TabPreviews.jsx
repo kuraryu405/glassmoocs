@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { LOCKED_TAB_MODE, PREVIEW_TABS } from '../constants.js';
 import { toAlphaColor } from '../utils.js';
 
@@ -44,21 +45,48 @@ export function BackgroundScenePreview({
   enabled,
   tabColors,
 }) {
-  const hasPreview = backgroundPreviewUrl && backgroundIsValid;
+  const hasPreview = Boolean(backgroundPreviewUrl && backgroundIsValid);
+  const [imageResult, setImageResult] = useState({ url: '', status: 'idle' });
+  const loadStatus = !hasPreview
+    ? 'idle'
+    : imageResult.url === backgroundPreviewUrl
+      ? imageResult.status
+      : 'loading';
+
+  const statusLabel =
+    loadStatus === 'error'
+      ? '画像の読み込みに失敗'
+      : loadStatus === 'loading'
+        ? '画像を読み込み中...'
+        : hasPreview
+          ? '背景あり'
+          : '既定背景';
 
   return (
     <div className="background-scene-card">
       <div
         className={hasPreview ? 'background-scene active' : 'background-scene'}
-        style={
-          hasPreview
-            ? {
-                '--background-preview-url': `url("${backgroundPreviewUrl}")`,
-              }
-            : undefined
-        }
         aria-hidden="true"
       >
+        {hasPreview && (
+          <img
+            key={backgroundPreviewUrl}
+            className={
+              loadStatus === 'ready'
+                ? 'background-scene-img ready'
+                : 'background-scene-img'
+            }
+            src={backgroundPreviewUrl}
+            alt=""
+            decoding="async"
+            onLoad={() =>
+              setImageResult({ url: backgroundPreviewUrl, status: 'ready' })
+            }
+            onError={() =>
+              setImageResult({ url: backgroundPreviewUrl, status: 'error' })
+            }
+          />
+        )}
         <div className="background-scene-glass">
           <div className="background-scene-toolbar">
             <span />
@@ -68,7 +96,7 @@ export function BackgroundScenePreview({
 
           <div className="background-scene-header">
             <strong>MOOCS Preview</strong>
-            <small>{hasPreview ? '背景あり' : '既定背景'}</small>
+            <small>{statusLabel}</small>
           </div>
 
           <PreviewTabRow enabled={enabled} tabColors={tabColors} compact />
@@ -88,12 +116,18 @@ export function BackgroundScenePreview({
 
       <div className="background-preview-copy">
         <strong>
-          {hasPreview ? '背景ライブプレビュー' : '背景画像は未設定'}
+          {loadStatus === 'error'
+            ? '背景画像を読み込めませんでした'
+            : hasPreview
+              ? '背景ライブプレビュー'
+              : '背景画像は未設定'}
         </strong>
         <small>
-          {hasPreview
-            ? backgroundPreviewHost
-            : '保存すると、開いているMOOCSページにも自動で反映されます。'}
+          {loadStatus === 'error'
+            ? 'URL が公開されているか、別の画像ファイルを選択してみてください。'
+            : hasPreview
+              ? backgroundPreviewHost
+              : '保存すると、開いているMOOCSページにも自動で反映されます。'}
         </small>
       </div>
     </div>
