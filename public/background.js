@@ -3188,14 +3188,19 @@
     }
 
     if (type === MESSAGE_TYPES.resetState) {
-      queueNonce += 1;
+      const resetNonce = ++queueNonce;
       const closingTabIds = [...activeSlidesTabIds];
       activeSlidesTabIds.clear();
       closingTabIds.forEach((tabId) => {
         closeTabQuietly(tabId).catch(() => {});
       });
       startupReady
-        .then(() => saveState(createIdleState()))
+        .then(() => {
+          if (resetNonce !== queueNonce) {
+            return loadStateRaw();
+          }
+          return saveState(createIdleState());
+        })
         .then((state) => sendResponse({ ok: true, state }))
         .catch((error) =>
           sendResponse({
