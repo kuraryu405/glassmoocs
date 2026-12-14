@@ -3099,6 +3099,17 @@
         continue;
       }
 
+      if (
+        Array.from(mutation.removedNodes).some(
+          (node) =>
+            node instanceof Element &&
+            !node.isConnected &&
+            node.matches('.glassmoocs-download-panel'),
+        )
+      ) {
+        return true;
+      }
+
       const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
       for (const node of changedNodes) {
         if (node instanceof Element) {

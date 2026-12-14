@@ -42,3 +42,26 @@ for (const placement of ['afterend', 'beforebegin', 'prepend']) {
   assert.equal(mutations, 1, `${placement}: mount once without mutation loop`);
 }
 console.log('Download panel placement and repeated mounting passed.');
+
+const contentSource = readFileSync(
+  new URL('../public/content.js', import.meta.url),
+  'utf8',
+);
+const observerStart = contentSource.indexOf('  function isExtensionOwnedNode(');
+const observerEnd = contentSource.indexOf('  function init()', observerStart);
+assert.ok(observerStart >= 0 && observerEnd > observerStart);
+runInNewContext(contentSource.slice(observerStart, observerEnd), context);
+
+const parent = Object.assign(new Element(), {
+  matches: () => false,
+  closest: () => null,
+});
+const panel = Object.assign(new Element(), {
+  isConnected: true,
+  matches: (selector) => selector.includes('.glassmoocs-download-panel'),
+});
+const mutation = { target: parent, addedNodes: [], removedNodes: [panel] };
+assert.equal(context.hasRelevantPageMutation([mutation]), false);
+panel.isConnected = false;
+assert.equal(context.hasRelevantPageMutation([mutation]), true);
+console.log('Download panel relocation and removal detection passed.');
